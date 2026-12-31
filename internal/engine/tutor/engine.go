@@ -675,6 +675,25 @@ func (e *TutorEngine) SetMicMutedHint(ctx context.Context, muted bool) {
 	_ = mp.SendMuteHint(hintCtx, muted)
 }
 
+// SetProviderPrivacyPaused blocks all provider inputs, including typed turns with
+// screenshots. An ordinary microphone mute must still allow text conversation.
+func (e *TutorEngine) SetProviderPrivacyPaused(paused bool) {
+	p, ok := e.provider.(interface{ SetPrivacyPaused(bool) })
+	if !ok {
+		return
+	}
+	e.mu.Lock()
+	p.SetPrivacyPaused(paused)
+	id := e.activeTurnID
+	if paused {
+		e.stopGen++
+	}
+	e.mu.Unlock()
+	if paused && id != "" {
+		e.completeActiveTurn(id)
+	}
+}
+
 type duplexPendingClearer interface {
 	ClearPendingAudio()
 }
@@ -744,28 +763,29 @@ func (e *TutorEngine) AbortDuplexTurn(clearPendingAudio bool) {
 		return
 	}
 	e.mu.Lock()
-	var turnID string
-	var cancel context.CancelFunc
-	if e.activeTurnID != "" && e.activeTurnIsDuplex {
-		turnID = e.activeTurnID
-		cancel = e.activeTurnCancel
-		e.activeTurnID = ""
-		e.activeTurnIsDuplex = false
-		e.activeTurnCancel = nil
+	defer e.mu.Unlock()
+	if e.activeTurnID == "" || !e.activeTurnIsDuplex {
+		return
 	}
-	e.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if turnID != "" {
-		e.abortTurnAndReleaseReservation(turnID)
-	}
-	if clearPendingAudio && e.provider != nil {
+	// Keep admission closed until old provider buffers have been retired.
+	// Otherwise an asynchronous abort can discard the first frame of a new turn.
+	if clearPendingAudio {
 		if c, ok := e.provider.(duplexPendingClearer); ok {
 			c.ClearPendingAudio()
 		}
 	}
+	if e.activeTurnCancel != nil {
+		e.activeTurnCancel()
+	}
+	if res, ok := e.popPendingReservationLocked(e.activeTurnID); ok {
+		e.budget.ReleaseReservation(res)
+	}
+	e.activeTurnID = ""
+	e.activeTurnIsDuplex = false
+	e.activeTurnCancel = nil
+	e.activeTurnEpoch = 0
+	e.activeTurnAudioStarted = false
+	e.fastCancel.Store(nil)
 }
 
 // StreamAudioFrame validates epoch/session/privacy/budget invariants and streams one live microphone
@@ -1242,6 +1262,7 @@ func (e *TutorEngine) closeAdmissionGateLocked() (context.CancelFunc, bool) {
 	cancel := e.activeTurnCancel
 	e.activeTurnCancel = nil
 	e.activeTurnID = ""
+	e.activeTurnIsDuplex = false
 	e.activeTurnEpoch = 0
 	e.activeTurnAudioStarted = false
 	e.fastCancel.Store(nil)

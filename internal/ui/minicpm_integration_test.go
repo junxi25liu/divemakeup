@@ -2,6 +2,8 @@ package ui
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -102,7 +104,20 @@ func TestMiniCPMProviderBuilderProbeAndLocalConsentExemption(t *testing.T) {
 }
 
 func TestMiniCPMHandsFreeStreamsBeforeSpeechEnds(t *testing.T) {
-	unitCh := make(chan int, 8)
+	testMiniCPMHandsFree(t, false, false)
+}
+
+func TestMiniCPMHandsFreeRestartAfterSystemLock(t *testing.T) {
+	testMiniCPMHandsFree(t, true, false)
+}
+
+func TestMiniCPMHandsFreeWakePreservesPCM(t *testing.T) {
+	testMiniCPMHandsFree(t, false, true)
+}
+
+func testMiniCPMHandsFree(t *testing.T, restart, wake bool) {
+	unitCh := make(chan int, 32)
+	prefix := make(chan int, 1)
 	var unitCount int
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,6 +147,20 @@ func TestMiniCPMHandsFreeStreamsBeforeSpeechEnds(t *testing.T) {
 				inID, _ := inp["input_id"].(string)
 				unitCount++
 				idx := unitCount
+				if idx == 1 {
+					audio, _ := inp["audio_base64"].(string)
+					raw, err := base64.StdEncoding.DecodeString(audio)
+					if err != nil || len(raw) != 16000*4 {
+						t.Error("invalid audio unit")
+						return
+					}
+					leading := 0
+					for len(raw) >= 4 && binary.LittleEndian.Uint32(raw) == 0 {
+						leading++
+						raw = raw[4:]
+					}
+					prefix <- leading
+				}
 				started, _ := json.Marshal(map[string]any{"type": "response.unit.started", "unit_index": idx, "input_id": inID})
 				_ = conn.Write(ctx, websocket.MessageText, started)
 				committed, _ := json.Marshal(map[string]any{"type": "response.unit.committed", "unit_index": idx})
@@ -168,6 +197,7 @@ func TestMiniCPMHandsFreeStreamsBeforeSpeechEnds(t *testing.T) {
 	}
 
 	core := NewSessionCore(SessionCoreOptions{
+		Mic:             &fakeHandsFreeMic{},
 		ConfigStore:     cfgStore,
 		OnboardingStore: onbStore,
 		Secrets:         config.NewMemorySecretStore(),
@@ -181,6 +211,20 @@ func TestMiniCPMHandsFreeStreamsBeforeSpeechEnds(t *testing.T) {
 		t.Fatalf("StartLiveSession: %v", err)
 	}
 	ep := core.epochs.Current()
+	if restart {
+		if !core.HandleSystemLockOrSleep() {
+			t.Fatal("no live mic to pause")
+		}
+		if err := core.StartHandsFreeAtomic(); err != nil {
+			t.Fatal(err)
+		}
+		if !core.PTTLeaseSnapshot().Active {
+			t.Fatal("mic lease not restored")
+		}
+	}
+	if wake && !core.sleepWake.EnterSleep(time.Now()) {
+		t.Fatal("failed to enter sleep")
+	}
 
 	// Feed 65 loud 20ms frames (1.3s continuous speech, NO silence/VADSpeechEnded yet!).
 	// Full-duplex streaming MUST emit unit #1 mid-utterance without waiting for silence.
@@ -198,13 +242,16 @@ func TestMiniCPMHandsFreeStreamsBeforeSpeechEnds(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FeedHandsFreeFrame(%d): %v", i, err)
 		}
-		if dec.Suppressed {
+		if dec.Suppressed && (!wake || i >= 6) {
 			t.Fatalf("unexpected suppression on frame %d", i)
 		}
 	}
 
 	select {
 	case idx := <-unitCh:
+		if n := <-prefix; n != 0 {
+			t.Fatalf("unexpected %d silent samples at start of loud input", n)
+		}
 		if idx != 1 {
 			t.Fatalf("expected streamed unit 1 mid-speech, got %d", idx)
 		}

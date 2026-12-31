@@ -259,7 +259,7 @@ func (p *MiniCPMPlanner) Plan(ctx context.Context, req PlanRequest) (PlanDecisio
 	if err := conn.Write(planCtx, websocket.MessageText, initPayload); err != nil {
 		return PlanDecision{}, sanitizeClassicTransportErr("minicpm", err)
 	}
-	if err := waitMiniCPMFrameType(planCtx, conn, "session.created"); err != nil {
+	if err := waitMiniCPMSession(planCtx, conn, p.model); err != nil {
 		return PlanDecision{}, fmt.Errorf("classic minicpm: wait session.created: %w", err)
 	}
 
@@ -401,7 +401,7 @@ func (p *MiniCPMPlanner) Plan(ctx context.Context, req PlanRequest) (PlanDecisio
 	return dec, nil
 }
 
-func waitMiniCPMFrameType(ctx context.Context, conn *websocket.Conn, want string) error {
+func waitMiniCPMSession(ctx context.Context, conn *websocket.Conn, model string) error {
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -413,11 +413,11 @@ func waitMiniCPMFrameType(ctx context.Context, conn *websocket.Conn, want string
 		if json.Unmarshal(data, &env) != nil {
 			continue
 		}
-		if env.Type == want {
-			return nil
-		}
-		if env.Type == "error" {
-			return fmt.Errorf("server returned error before %s", want)
+		switch env.Type {
+		case "session.created":
+			return config.VerifyMiniCPMSessionModel(model, data)
+		case "error", "session.closed":
+			return errors.New("server rejected MiniCPM session")
 		}
 	}
 }

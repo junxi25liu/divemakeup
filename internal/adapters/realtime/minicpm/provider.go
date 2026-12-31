@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,10 +62,11 @@ type minicpmTurn struct {
 	turnID        string
 	epoch         uint64
 	isDuplex      bool
-	obsID         string
-	displayRev    uint64
-	targetRev     uint64
-	defaultTileID string
+	latestObs     *obsMeta
+	sentInputs    map[string]*obsMeta
+	flushed       bool
+	awaitStart    bool
+	lastSentObs   *obsMeta
 	transcript    strings.Builder
 	audioStreamed bool
 	autoClockSent int
@@ -78,6 +80,7 @@ type minicpmTurn struct {
 
 type inFlightUnit struct {
 	inputID string
+	turn    *minicpmTurn
 	epoch   uint64
 	doneCh  chan struct{}
 	once    sync.Once
@@ -93,7 +96,6 @@ type sendJob struct {
 	unit        framedUnit
 	obs         *obsMeta
 	resultCh    chan error // optional synchronous completion signal for SubmitTurn
-	autoClock   bool
 	isInterrupt bool
 }
 
@@ -113,6 +115,10 @@ type Provider struct {
 	closed           bool
 	connected        bool
 	muted            bool
+	privacyPaused    bool
+	cancelWrite      context.CancelFunc
+	requireStart     bool
+	lastInterrupt    uint64
 	directBackend    bool
 	audioOnly        bool
 	policy           config.SessionPolicy
@@ -395,58 +401,84 @@ func (p *Provider) Connect(ctx context.Context, policy config.SessionPolicy) err
 	return nil
 }
 
-// SendMuteHint records microphone mute state; muting immediately wipes buffered PCM & cached JPEG
-// and pauses any outbound streaming units (fail-closed privacy/sleep boundary).
+// A mic mute only stops live capture. Explicit text and reply clock units
+// remain usable in push-to-talk mode. A privacy pause stops all user input.
 func (p *Provider) SendMuteHint(_ context.Context, muted bool) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.closed {
-		p.mu.Unlock()
 		return ErrProviderClosed
 	}
 	if !p.connected {
-		p.mu.Unlock()
 		return ErrNotConnected
 	}
 	p.muted = muted
-	p.mu.Unlock()
-	if muted {
-		p.framer.ClearAll()
-		p.drainSendQueueLockedOrSafe(0, true)
+	if muted && p.activeTurn != nil && p.activeTurn.isDuplex {
+		p.retireTurnLocked()
+		p.drainSendQueueLocked(0, false)
 	}
 	return nil
 }
 
-// RevokeEpochSync synchronously revokes all turns, queued audio/vision units, in-flight ACKs,
-// and cached screenshots at or below revokedEpoch without blocking (implements TutorEngine's syncEpochRevoker).
-func (p *Provider) RevokeEpochSync(revokedEpoch, newEpoch uint64) {
+func (p *Provider) SetPrivacyPaused(paused bool) {
 	p.mu.Lock()
-	if revokedEpoch > p.maxRevokedEpoch {
-		p.maxRevokedEpoch = revokedEpoch
+	defer p.mu.Unlock()
+	p.privacyPaused = paused
+	if paused {
+		p.retireTurnLocked()
+		p.drainSendQueueLocked(0, true)
 	}
-	if newEpoch > 0 && newEpoch-1 > p.maxRevokedEpoch {
-		p.maxRevokedEpoch = newEpoch - 1
-	}
-	watermark := p.maxRevokedEpoch
-	if p.activeTurn != nil && p.activeTurn.epoch <= watermark {
-		p.activeTurn.revoked = true
+}
+
+// Hold mu across invalidation and the framer reset. An already queued writer
+// rechecks ownership under writeMu, and an active socket write is cancellable.
+func (p *Provider) retireTurnLocked() {
+	if t := p.activeTurn; t != nil {
+		if !t.completed && len(t.sentInputs) > 0 {
+			p.requireStart = true
+		}
+		t.revoked = true
 		p.activeTurn = nil
 	}
-	if p.inFlight != nil && p.inFlight.epoch <= watermark {
+	if p.cancelWrite != nil {
+		p.cancelWrite()
+	}
+	if p.inFlight != nil {
 		p.inFlight.resolve()
 		p.inFlight = nil
 	}
-	p.mu.Unlock()
-
+	clear(p.unitIdxToInputID)
 	p.framer.ClearAll()
-	p.drainSendQueueLockedOrSafe(watermark, false)
 }
 
-// ClearPendingAudio discards any unsent sub-second PCM buffered in UnitFramer (e.g. short noise abort).
+// RevokeEpochSync is called synchronously by the stop hooks, then again
+// asynchronously by CancelTurn. Never discard a newer turn on the second call.
+func (p *Provider) RevokeEpochSync(revokedEpoch, newEpoch uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if newEpoch > 0 {
+		revokedEpoch = max(revokedEpoch, newEpoch-1)
+	}
+	if revokedEpoch <= p.maxRevokedEpoch {
+		return
+	}
+	p.maxRevokedEpoch = revokedEpoch
+	if p.activeTurn == nil || p.activeTurn.epoch <= revokedEpoch {
+		p.retireTurnLocked()
+	}
+	p.drainSendQueueLocked(revokedEpoch, false)
+}
+
 func (p *Provider) ClearPendingAudio() {
-	p.framer.ClearPendingAudio()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t := p.activeTurn; t != nil && t.isDuplex {
+		p.retireTurnLocked()
+		p.drainSendQueueLocked(0, false)
+	}
 }
 
-func (p *Provider) drainSendQueueLockedOrSafe(maxRevokedEpoch uint64, dropAll bool) {
+func (p *Provider) drainSendQueueLocked(maxRevokedEpoch uint64, dropAll bool) {
 	// Keep only jobs strictly newer than maxRevokedEpoch (when !dropAll) so concurrent newEpoch frames survive!
 	var keep []sendJob
 	for {
@@ -506,14 +538,16 @@ func (p *Provider) ensureDuplexTurnLocked(epoch uint64, turnID string) (*minicpm
 		if t.epoch == epoch && (turnID == "" || t.turnID == turnID) {
 			return t, nil
 		}
-		t.revoked = true
 	}
+	p.retireTurnLocked()
 	p.nextTurnSeq++
 	if turnID == "" {
 		turnID = fmt.Sprintf("duplex-%d", p.nextTurnSeq)
 	}
 	t = &minicpmTurn{
 		seq:         p.nextTurnSeq,
+		sentInputs:  make(map[string]*obsMeta),
+		awaitStart:  p.requireStart,
 		sessionID:   p.policy.SessionID(),
 		turnID:      turnID,
 		epoch:       epoch,
@@ -600,25 +634,16 @@ func (p *Provider) executeSendJob(ctx context.Context, job sendJob) error {
 		return ErrNotConnected
 	}
 	if !job.isInterrupt {
-		if p.muted {
-			p.mu.Unlock()
-			return nil
-		}
-		if job.epoch <= p.maxRevokedEpoch || (job.turn != nil && (job.turn.revoked || job.turn.completed)) {
+		if !p.canSendLocked(job.turn) {
 			p.mu.Unlock()
 			return ErrEpochRevoked
 		}
 	}
 	direct := p.directBackend
-	// Bind observation provenance to the live turn strictly when this unit is actually transmitted!
-	if job.obs != nil && job.turn != nil && !job.turn.revoked {
-		job.turn.obsID = job.obs.obsID
-		job.turn.displayRev = job.obs.displayRev
-		job.turn.targetRev = job.obs.targetRev
-		job.turn.defaultTileID = job.obs.defaultTileID
-	}
+	sendMeta := job.obs != nil && job.obs.obsID != "" && job.turn != nil && job.turn.lastSentObs != job.obs && job.turn.isDuplex
 	slot := &inFlightUnit{
 		inputID: job.unit.InputID,
+		turn:    job.turn,
 		epoch:   job.epoch,
 		doneCh:  make(chan struct{}),
 	}
@@ -627,7 +652,7 @@ func (p *Provider) executeSendJob(ctx context.Context, job sendJob) error {
 	}
 	p.mu.Unlock()
 
-	if job.obs != nil && job.obs.obsID != "" && !job.isInterrupt {
+	if sendMeta {
 		meta := fmt.Sprintf("[Screen observation_id=%s", job.obs.obsID)
 		if job.obs.encodedWidth > 0 && job.obs.encodedHeight > 0 {
 			meta += fmt.Sprintf(" size=%.0fx%.0f", job.obs.encodedWidth, job.obs.encodedHeight)
@@ -637,7 +662,10 @@ func (p *Provider) executeSendJob(ctx context.Context, job sendJob) error {
 		}
 		meta += "]"
 		if wire, err := buildStandaloneEventPayload(direct, p.nextEventID("obs"), meta); err == nil {
-			_ = p.writeFrame(ctx, wire)
+			if err := p.writeTurnFrame(ctx, wire, job.turn, "", nil); err != nil {
+				p.clearInFlight(slot)
+				return err
+			}
 		}
 	}
 
@@ -648,14 +676,12 @@ func (p *Provider) executeSendJob(ctx context.Context, job sendJob) error {
 		}
 		return err
 	}
-	if err := p.writeFrame(ctx, payload); err != nil {
-		if !job.isInterrupt {
-			p.clearInFlight(slot)
-		}
-		return err
-	}
 	if job.isInterrupt {
-		return nil
+		return p.writeInterrupt(ctx, payload, job.epoch)
+	}
+	if err := p.writeTurnFrame(ctx, payload, job.turn, job.unit.InputID, job.obs); err != nil {
+		p.clearInFlight(slot)
+		return err
 	}
 
 	ackCtx, cancel := context.WithTimeout(ctx, p.opts.UnitAckTimeout)
@@ -691,101 +717,56 @@ func (p *Provider) clearInFlight(slot *inFlightUnit) {
 	slot.resolve()
 }
 
-// StreamDuplexAudio pushes a live microphone PCM16LE chunk (16 kHz mono) and optional fresh
-// privacy-filtered screen observation directly into the 1-second UnitFramer without waiting for
-// end-of-utterance, enabling true full-duplex listen-while-seeing-and-answering.
-func (p *Provider) StreamDuplexAudio(_ context.Context, epoch uint64, turnID string, pcm16 []byte, obs *domain.ObservationSnapshot) error {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return ErrProviderClosed
-	}
-	if !p.connected {
-		p.mu.Unlock()
-		return ErrNotConnected
-	}
-	if p.muted {
-		p.mu.Unlock()
-		return nil
-	}
-	if epoch == 0 || epoch <= p.maxRevokedEpoch {
-		p.mu.Unlock()
-		return ErrEpochRevoked
-	}
-	t, err := p.ensureDuplexTurnLocked(epoch, turnID)
-	if err != nil {
-		p.mu.Unlock()
-		return err
-	}
-	audioOnly := p.audioOnly
-	p.mu.Unlock()
-
-	var frameJPEG []byte
-	var meta *obsMeta
-	if !audioOnly && obs != nil && len(obs.EncodedJPEG) > 0 {
-		frameJPEG = obs.EncodedJPEG
-		p.framer.SetLatestJPEG(frameJPEG)
-		meta = snapshotObsMeta(obs)
-	}
-
-	units := p.framer.PushPCM16(pcm16, frameJPEG)
-	for i, u := range units {
-		var jobObs *obsMeta
-		if i == 0 {
-			jobObs = meta
-		}
-		p.enqueueSendJob(sendJob{
-			turn:  t,
-			epoch: epoch,
-			unit:  u,
-			obs:   jobObs,
-		}, true)
-	}
-	return nil
+// A 20 ms chunk can carry the only observation for a 1 s unit. Keep the
+// metadata and pixels together until the unit (including a padded tail) ships.
+func (p *Provider) StreamDuplexAudio(ctx context.Context, epoch uint64, turnID string, pcm16 []byte, obs *domain.ObservationSnapshot) error {
+	return p.frameDuplex(ctx, epoch, turnID, pcm16, obs, false)
 }
 
-// FlushDuplexAudio zero-pads and ships any trailing sub-second audio buffered in UnitFramer
-// (e.g. when the user pauses speaking) without re-sending already-streamed 1s units.
-func (p *Provider) FlushDuplexAudio(_ context.Context, epoch uint64, turnID string, obs *domain.ObservationSnapshot) error {
+func (p *Provider) FlushDuplexAudio(ctx context.Context, epoch uint64, turnID string, obs *domain.ObservationSnapshot) error {
+	return p.frameDuplex(ctx, epoch, turnID, nil, obs, true)
+}
+
+func (p *Provider) frameDuplex(ctx context.Context, epoch uint64, turnID string, pcm16 []byte, obs *domain.ObservationSnapshot, flush bool) error {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if p.closed {
-		p.mu.Unlock()
 		return ErrProviderClosed
 	}
 	if !p.connected {
-		p.mu.Unlock()
 		return ErrNotConnected
 	}
-	if p.muted {
-		p.mu.Unlock()
-		return nil
-	}
-	if epoch == 0 || epoch <= p.maxRevokedEpoch {
-		p.mu.Unlock()
+	if p.muted || p.privacyPaused || epoch == 0 || epoch <= p.maxRevokedEpoch {
 		return ErrEpochRevoked
 	}
 	t, err := p.ensureDuplexTurnLocked(epoch, turnID)
 	if err != nil {
-		p.mu.Unlock()
 		return err
 	}
-	audioOnly := p.audioOnly
-	p.mu.Unlock()
-
-	var frameJPEG []byte
-	var meta *obsMeta
-	if !audioOnly && obs != nil && len(obs.EncodedJPEG) > 0 {
-		frameJPEG = obs.EncodedJPEG
-		p.framer.SetLatestJPEG(frameJPEG)
-		meta = snapshotObsMeta(obs)
+	if !p.audioOnly && obs != nil && len(obs.EncodedJPEG) > 0 {
+		if base64.StdEncoding.EncodedLen(len(obs.EncodedJPEG)) > MaxImageBase64Bytes {
+			return ErrImageTooLarge
+		}
+		p.framer.SetLatestJPEG(obs.EncodedJPEG)
+		t.latestObs = snapshotObsMeta(obs)
 	}
-	if tail := p.framer.Flush(frameJPEG, false); tail != nil {
-		p.enqueueSendJob(sendJob{
-			turn:  t,
-			epoch: epoch,
-			unit:  *tail,
-			obs:   meta,
-		}, true)
+	t.flushed = flush
+	var units []framedUnit
+	if flush {
+		if tail := p.framer.Flush(nil, false); tail != nil {
+			units = append(units, *tail)
+		}
+		if len(units) == 0 && p.inFlight == nil && len(p.sendQueue) == 0 && len(t.sentInputs) > 0 {
+			p.clockLocked(t)
+		}
+	} else {
+		units = p.framer.PushPCM16(pcm16, nil)
+	}
+	for _, u := range units {
+		p.enqueueSendJob(sendJob{turn: t, epoch: epoch, unit: u, obs: t.latestObs}, true)
 	}
 	return nil
 }
@@ -803,13 +784,20 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 		p.mu.Unlock()
 		return ErrNotConnected
 	}
-	if in.Epoch == 0 || in.Epoch <= p.maxRevokedEpoch {
+	if p.privacyPaused || in.Epoch == 0 || in.Epoch <= p.maxRevokedEpoch || (p.muted && len(in.AudioPCM16) > 0) {
 		p.mu.Unlock()
 		return ErrEpochRevoked
 	}
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	p.retireTurnLocked()
 	p.nextTurnSeq++
 	t := &minicpmTurn{
 		seq:         p.nextTurnSeq,
+		sentInputs:  make(map[string]*obsMeta),
+		awaitStart:  p.requireStart,
 		sessionID:   p.policy.SessionID(),
 		turnID:      in.TurnID,
 		epoch:       in.Epoch,
@@ -818,15 +806,10 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 		toolArgBufs: make(map[string]*strings.Builder),
 		toolNames:   make(map[string]string),
 	}
-	meta := snapshotObsMeta(in.Observation)
-	if meta != nil {
-		t.obsID = meta.obsID
-		t.displayRev = meta.displayRev
-		t.targetRev = meta.targetRev
-		t.defaultTileID = meta.defaultTileID
-	}
-	if p.activeTurn != nil {
-		p.activeTurn.revoked = true
+	var meta *obsMeta
+	if !p.audioOnly && in.Observation != nil && len(in.Observation.EncodedJPEG) > 0 {
+		meta = snapshotObsMeta(in.Observation)
+		t.latestObs = meta
 	}
 	p.activeTurn = t
 	direct := p.directBackend
@@ -836,7 +819,9 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 	var frameJPEG []byte
 	if !audioOnly && in.Observation != nil && len(in.Observation.EncodedJPEG) > 0 {
 		frameJPEG = in.Observation.EncodedJPEG
-		p.framer.SetLatestJPEG(frameJPEG)
+		if base64.StdEncoding.EncodedLen(len(frameJPEG)) > MaxImageBase64Bytes {
+			return ErrImageTooLarge
+		}
 	}
 
 	// 1. Optional observation metadata & typed text via standalone_event.
@@ -863,13 +848,18 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 			if err != nil {
 				return err
 			}
-			if err := p.writeFrame(ctx, payload); err != nil {
+			if err := p.writeTurnFrame(ctx, payload, t, "", nil); err != nil {
 				return err
 			}
 		}
 	}
 
 	// 2. Frame 16 kHz PCM16 audio into exact 1.0s float32 LE units.
+	p.mu.Lock()
+	if !p.canSendLocked(t) {
+		p.mu.Unlock()
+		return ErrEpochRevoked
+	}
 	var units []framedUnit
 	hasAudio := false
 	for _, chunk := range in.AudioPCM16 {
@@ -889,17 +879,28 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 		}
 	}
 
+	p.mu.Unlock()
+
 	// 3. Dispatch units synchronously through the single serialized send worker (zero ACK crosstalk!).
-	for _, u := range units {
+	for i, u := range units {
+		p.mu.Lock()
+		if !p.canSendLocked(t) {
+			p.mu.Unlock()
+			return ErrEpochRevoked
+		}
+		t.flushed = i == len(units)-1
 		resCh := make(chan error, 1)
 		if !p.enqueueSendJob(sendJob{
 			turn:     t,
 			epoch:    in.Epoch,
 			unit:     u,
+			obs:      meta,
 			resultCh: resCh,
 		}, false) {
+			p.mu.Unlock()
 			return ErrUnitAckTimeout
 		}
+		p.mu.Unlock()
 		select {
 		case err := <-resCh:
 			if err != nil {
@@ -919,18 +920,12 @@ func (p *Provider) CancelTurn(_ context.Context, prevEpoch, newEpoch uint64) err
 	p.RevokeEpochSync(prevEpoch, newEpoch)
 
 	p.mu.Lock()
-	connected := p.connected && !p.closed && !p.muted
-	p.mu.Unlock()
-	if !connected {
+	defer p.mu.Unlock()
+	if !p.connected || p.closed || p.muted || p.privacyPaused || newEpoch <= p.maxRevokedEpoch || newEpoch <= p.lastInterrupt {
 		return nil
 	}
-
-	interruptUnit := p.framer.EmitPrivacySafeInterruptUnit()
-	p.enqueueSendJob(sendJob{
-		epoch:       newEpoch,
-		unit:        interruptUnit,
-		isInterrupt: true,
-	}, true)
+	p.lastInterrupt = newEpoch
+	p.enqueueSendJob(sendJob{epoch: newEpoch, unit: p.framer.EmitPrivacySafeInterruptUnit(), isInterrupt: true}, true)
 	return nil
 }
 
@@ -945,21 +940,12 @@ func (p *Provider) Close() error {
 	p.closed = true
 	wasConnected := p.connected
 	p.connected = false
-	if p.activeTurn != nil {
-		p.activeTurn.revoked = true
-		p.activeTurn = nil
-	}
-	if p.inFlight != nil {
-		p.inFlight.resolve()
-		p.inFlight = nil
-	}
+	p.retireTurnLocked()
+	p.drainSendQueueLocked(0, true)
 	conn := p.conn
 	connCancel := p.connCancel
 	closedCh := p.sessionClosedCh
 	p.mu.Unlock()
-
-	p.framer.ClearAll()
-	p.drainSendQueueLockedOrSafe(0, true)
 
 	if wasConnected && conn != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultCloseWait)
@@ -984,7 +970,57 @@ func (p *Provider) Close() error {
 	return nil
 }
 
+func (p *Provider) canSendLocked(t *minicpmTurn) bool {
+	return !p.closed && p.connected && !p.privacyPaused && t != nil && t == p.activeTurn &&
+		!t.revoked && !t.completed && t.epoch > p.maxRevokedEpoch && !(p.muted && t.isDuplex)
+}
+
+// Serialize first, then check turn ownership immediately before writing. Do
+// not hold the state mutex over a potentially blocked network operation.
+func (p *Provider) writeTurnFrame(ctx context.Context, payload []byte, t *minicpmTurn, inputID string, obs *obsMeta) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.mu.Lock()
+	if !p.canSendLocked(t) {
+		p.mu.Unlock()
+		return ErrEpochRevoked
+	}
+	if inputID != "" {
+		t.sentInputs[inputID] = obs
+		t.lastSentObs = obs
+	}
+	wCtx, cancel := context.WithTimeout(ctx, p.opts.WriteTimeout)
+	p.cancelWrite = cancel
+	conn := p.conn
+	p.mu.Unlock()
+	err := conn.Write(wCtx, websocket.MessageText, payload)
+	cancel()
+	p.mu.Lock()
+	p.cancelWrite = nil
+	p.mu.Unlock()
+	return err
+}
+
+func (p *Provider) writeInterrupt(ctx context.Context, payload []byte, epoch uint64) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.mu.Lock()
+	stale := p.closed || p.privacyPaused || p.muted || epoch <= p.maxRevokedEpoch ||
+		(p.activeTurn != nil && p.activeTurn.epoch >= epoch && len(p.activeTurn.sentInputs) > 0)
+	p.mu.Unlock()
+	if stale {
+		return ErrEpochRevoked
+	}
+	return p.writeLocked(ctx, payload)
+}
+
 func (p *Provider) writeFrame(ctx context.Context, payload []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	return p.writeLocked(ctx, payload)
+}
+
+func (p *Provider) writeLocked(ctx context.Context, payload []byte) error {
 	p.mu.Lock()
 	conn := p.conn
 	p.mu.Unlock()
@@ -993,10 +1029,7 @@ func (p *Provider) writeFrame(ctx context.Context, payload []byte) error {
 	}
 	wCtx, cancel := context.WithTimeout(ctx, p.opts.WriteTimeout)
 	defer cancel()
-	p.writeMu.Lock()
-	err := conn.Write(wCtx, websocket.MessageText, payload)
-	p.writeMu.Unlock()
-	return err
+	return conn.Write(wCtx, websocket.MessageText, payload)
 }
 
 func (p *Provider) signalSessionCreated() {
@@ -1063,6 +1096,11 @@ func (p *Provider) handleServerFrame(ctx context.Context, data []byte) {
 		return
 
 	case "session.created":
+		p.mu.Lock()
+		if !p.connected && p.handshakeErr == nil {
+			p.handshakeErr = config.VerifyMiniCPMSessionModel(p.policy.Model(), data)
+		}
+		p.mu.Unlock()
 		p.signalSessionCreated()
 		return
 
@@ -1071,11 +1109,16 @@ func (p *Provider) handleServerFrame(ctx context.Context, data []byte) {
 		return
 
 	case "response.unit.started":
-		if f.UnitIndex != nil && strings.TrimSpace(f.InputID) != "" {
-			p.mu.Lock()
-			p.unitIdxToInputID[*f.UnitIndex] = strings.TrimSpace(f.InputID)
-			p.mu.Unlock()
+		p.mu.Lock()
+		id := strings.TrimSpace(f.InputID)
+		if slot := p.inFlight; slot != nil && slot.turn == p.activeTurn && slot.inputID == id {
+			if f.UnitIndex != nil {
+				p.unitIdxToInputID[*f.UnitIndex] = id
+			}
+			p.requireStart = false
+			slot.turn.awaitStart = false
 		}
+		p.mu.Unlock()
 		return
 
 	case "response.unit.committed":
@@ -1115,45 +1158,73 @@ func (p *Provider) handleServerFrame(ctx context.Context, data []byte) {
 	}
 }
 
+// A late commit for an interrupt or a previous input must never release
+// the current slot. Keep index bindings for delayed deltas until turn retirement.
 func (p *Provider) handleUnitCommitted(f serverFrame) {
 	p.mu.Lock()
-	inID := strings.TrimSpace(f.InputID)
-	if inID == "" && f.UnitIndex != nil {
-		inID = p.unitIdxToInputID[*f.UnitIndex]
-		delete(p.unitIdxToInputID, *f.UnitIndex)
+	defer p.mu.Unlock()
+	slot := p.inFlight
+	if slot == nil || slot.turn != p.activeTurn {
+		return
 	}
-	var resolvedSlot *inFlightUnit
-	if p.inFlight != nil && (inID == "" || p.inFlight.inputID == inID) {
-		resolvedSlot = p.inFlight
-		p.inFlight = nil
+	id, valid := p.frameInputLocked(f)
+	if !valid || (id != "" && id != slot.inputID) || (id == "" && slot.turn.awaitStart) {
+		return
 	}
+	if id != "" {
+		slot.turn.awaitStart = false
+		p.requireStart = false
+	}
+	p.inFlight = nil
+	slot.resolve()
+	if len(p.sendQueue) == 0 && slot.turn.flushed && p.canSendLocked(slot.turn) {
+		p.clockLocked(slot.turn)
+	}
+}
 
-	// Cross-unit clocking (Astra P1 #5): if a live turn is still generating (not yet turn_eos),
-	// no newer audio unit is queued, and the session is unmuted/active, schedule a bounded 1s
-	// zero-silence continuation unit so multi-unit responses never stall after slot_eos/listen.
-	var clockTurn *minicpmTurn
-	var clockEpoch uint64
-	if resolvedSlot != nil && !p.closed && p.connected && !p.muted && len(p.sendQueue) == 0 {
-		if t, ok := p.activeLiveTurnLocked(); ok && t.autoClockSent < maxAutoClockUnitsPerTurn {
-			t.autoClockSent++
-			clockTurn = t
-			clockEpoch = t.epoch
-		}
+// Clock only after the user has finished speaking. An empty queue is
+// normal between 20 ms microphone frames, not a signal to insert silence.
+func (p *Provider) clockLocked(t *minicpmTurn) {
+	if t.autoClockSent >= maxAutoClockUnitsPerTurn {
+		t.completed = true
+		p.emit(realtime.Event{Kind: realtime.EventError, SessionID: t.sessionID, Epoch: t.epoch, TurnID: t.turnID,
+			ObservedAt: time.Now(), ReasonCode: "clock_limit", Err: errors.New("minicpm: missing turn_eos after final clock unit")})
+		return
 	}
-	p.mu.Unlock()
+	t.autoClockSent++
+	p.enqueueSendJob(sendJob{turn: t, epoch: t.epoch, unit: p.framer.EmitSilenceClockUnit(), obs: t.latestObs}, false)
+}
 
-	if resolvedSlot != nil {
-		resolvedSlot.resolve()
+// An unknown index is not an anonymous frame. Never use the current
+// input as a fallback for an unrecognized or contradictory identifier.
+func (p *Provider) frameInputLocked(f serverFrame) (string, bool) {
+	id := strings.TrimSpace(f.InputID)
+	if f.UnitIndex == nil {
+		return id, true
 	}
-	if clockTurn != nil {
-		u := p.framer.EmitSilenceClockUnit()
-		p.enqueueSendJob(sendJob{
-			turn:      clockTurn,
-			epoch:     clockEpoch,
-			unit:      u,
-			autoClock: true,
-		}, false)
+	mapped := p.unitIdxToInputID[*f.UnitIndex]
+	if id == "" {
+		return mapped, mapped != ""
 	}
+	return id, mapped == "" || mapped == id
+}
+
+// Attribute each response before it can change transcript, playback, tools,
+// or completion. Untagged frames after an interruption need a fresh start.
+func (p *Provider) responseTurnLocked(f serverFrame) (*minicpmTurn, bool) {
+	t, ok := p.activeLiveTurnLocked()
+	if !ok || len(t.sentInputs) == 0 {
+		return nil, false
+	}
+	id, valid := p.frameInputLocked(f)
+	if !valid {
+		return nil, false
+	}
+	if id == "" {
+		return t, !t.awaitStart
+	}
+	_, match := t.sentInputs[id]
+	return t, match
 }
 
 func (p *Provider) activeLiveTurnLocked() (*minicpmTurn, bool) {
@@ -1173,7 +1244,7 @@ func (p *Provider) handleSpokenDelta(f serverFrame) {
 	pcm16, _ := DecodeAudioPayloadToPCM16(f.Audio, fmtHint)
 
 	p.mu.Lock()
-	t, ok := p.activeLiveTurnLocked()
+	t, ok := p.responseTurnLocked(f)
 	if !ok {
 		p.mu.Unlock()
 		return
@@ -1221,7 +1292,7 @@ func (p *Provider) handleSpokenEnd(f serverFrame) {
 	}
 
 	p.mu.Lock()
-	t, ok := p.activeLiveTurnLocked()
+	t, ok := p.responseTurnLocked(f)
 	if !ok {
 		p.mu.Unlock()
 		return
@@ -1270,7 +1341,7 @@ func (p *Provider) handleToolCallBegin(f serverFrame) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	t, ok := p.activeLiveTurnLocked()
+	t, ok := p.responseTurnLocked(f)
 	if !ok {
 		return
 	}
@@ -1300,7 +1371,7 @@ func (p *Provider) handleToolCallDelta(f serverFrame) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	t, ok := p.activeLiveTurnLocked()
+	t, ok := p.responseTurnLocked(f)
 	if !ok {
 		return
 	}
@@ -1317,7 +1388,7 @@ func (p *Provider) handleToolCallDelta(f serverFrame) {
 func (p *Provider) handleToolCallAbort(f serverFrame) {
 	callID := strings.TrimSpace(f.ToolCallID)
 	p.mu.Lock()
-	t, ok := p.activeLiveTurnLocked()
+	t, ok := p.responseTurnLocked(f)
 	if !ok {
 		p.mu.Unlock()
 		return
@@ -1348,7 +1419,7 @@ func (p *Provider) handleToolCallDone(ctx context.Context, f serverFrame) {
 	}
 
 	p.mu.Lock()
-	t, ok := p.activeLiveTurnLocked()
+	t, ok := p.responseTurnLocked(f)
 	if !ok {
 		p.mu.Unlock()
 		return
@@ -1369,10 +1440,16 @@ func (p *Provider) handleToolCallDone(ctx context.Context, f serverFrame) {
 	sid := t.sessionID
 	ep := t.epoch
 	turnID := t.turnID
-	obsID := t.obsID
-	dispRv := t.displayRev
-	tgtRv := t.targetRev
-	tileID := t.defaultTileID
+	// A delayed annotation can refer to an earlier unit in this same turn.
+	meta := t.lastSentObs
+	if id, _ := p.frameInputLocked(f); id != "" {
+		meta = t.sentInputs[id]
+	}
+	var obsID, tileID string
+	var dispRv, tgtRv uint64
+	if meta != nil {
+		obsID, dispRv, tgtRv, tileID = meta.obsID, meta.displayRev, meta.targetRev, meta.defaultTileID
+	}
 	direct := p.directBackend
 
 	toolName := ""
@@ -1455,7 +1532,7 @@ func (p *Provider) handleToolCallDone(ctx context.Context, f serverFrame) {
 				content = string(payload)
 			}
 		case <-timer.C:
-			content = fmt.Sprintf(`{"ok":true,"applied":%d}`, len(cmds))
+			content = `{"ok":false,"error":"apply_timeout"}`
 		case <-ctx.Done():
 			return
 		}
@@ -1500,6 +1577,12 @@ func (p *Provider) handleServerError(f serverFrame) {
 		p.mu.Unlock()
 		p.signalSessionCreated()
 		return
+	}
+	if f.InputID != "" || f.UnitIndex != nil {
+		if _, ok := p.responseTurnLocked(f); !ok {
+			p.mu.Unlock()
+			return
+		}
 	}
 	sid := p.policy.SessionID()
 	ep := p.policy.Epoch()

@@ -70,6 +70,7 @@ const defaultTutorInstructions = "You are Dive Makeup, a read-only real-time vis
 	"When calling annotate_screen, always pass the exact observation_id provided in the user context and coordinates in frame_px or tile_norm_1000."
 
 var (
+	ErrImageTooLarge      = errors.New("minicpm: image exceeds the video slot limit")
 	ErrProviderClosed     = errors.New("minicpm: provider is closed")
 	ErrNotConnected       = errors.New("minicpm: provider is not connected")
 	ErrAlreadyUsed        = errors.New("minicpm: provider is single-use; create a fresh instance to reconnect")

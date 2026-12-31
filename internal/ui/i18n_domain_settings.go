@@ -610,6 +610,18 @@ var v050Dict = map[string]locale8{
 		zh: "MiniCPM-o 全双工", tw: "MiniCPM-o 全雙工", en: "MiniCPM-o Duplex", ja: "MiniCPM-o 全二重",
 		de: "MiniCPM-o Duplex", ko: "MiniCPM-o 전이중", es: "MiniCPM-o Dúplex", fr: "MiniCPM-o Duplex",
 	},
+	"minicpm_probe_hint": {
+		zh: "已连接。若服务端不返回模型名，请在服务端确认加载的版本。", tw: "已連線。若伺服器未回傳模型名稱，請在伺服器確認載入的版本。",
+		en: "Connected. If the server omits the model name, check the loaded version on the server.", ja: "接続しました。モデル名が返されない場合はサーバー側でバージョンを確認してください。",
+		de: "Verbunden. Wenn der Modellname fehlt, prüfen Sie die geladene Version auf dem Server.", ko: "연결되었습니다. 모델 이름이 없으면 서버에서 로드된 버전을 확인하세요.",
+		es: "Conectado. Si falta el nombre del modelo, comprueba la versión cargada en el servidor.", fr: "Connexion établie. Si le nom du modèle manque, vérifiez la version chargée sur le serveur.",
+	},
+	"minicpm_model_mismatch": {
+		zh: "服务端返回的模型与所选版本不符，请检查模型和服务地址。", tw: "伺服器回傳的模型與所選版本不符，請檢查模型和服務位址。",
+		en: "The server reported a different model. Check the model and endpoint.", ja: "サーバーのモデルが選択と異なります。モデルと接続先を確認してください。",
+		de: "Der Server meldet ein anderes Modell. Prüfen Sie Modell und Endpunkt.", ko: "서버가 다른 모델을 반환했습니다. 모델과 주소를 확인하세요.",
+		es: "El servidor indicó otro modelo. Revisa el modelo y la dirección.", fr: "Le serveur indique un autre modèle. Vérifiez le modèle et l’adresse.",
+	},
 	"minicpm_endpoint_label": {
 		zh: "WebSocket 地址（semantic-v5）", tw: "WebSocket 位址（semantic-v5）", en: "WebSocket URL (semantic-v5)", ja: "WebSocket URL (semantic-v5)",
 		de: "WebSocket-URL (semantic-v5)", ko: "WebSocket URL (semantic-v5)", es: "URL WebSocket (semantic-v5)", fr: "URL WebSocket (semantic-v5)",

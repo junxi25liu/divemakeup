@@ -532,8 +532,14 @@ func (c *SessionCore) AbortPTT(source PTTSource, token uint64, isWatchdogTimeout
 	c.opMu.Lock()
 	engForMute := c.activeEngine
 	c.opMu.Unlock()
-	if engForMute != nil && owner != PTTSourceHandsFree {
-		engForMute.SetMicMutedHint(context.Background(), true)
+	if engForMute != nil {
+		if owner != PTTSourceHandsFree {
+			engForMute.SetMicMutedHint(context.Background(), true)
+		} else if engForMute.SupportsContinuousAudioStream() {
+			engForMute.SetMicMutedHint(context.Background(), true)
+			engForMute.AbortDuplexTurn(true)
+			c.resetHandsFreeBuffers(engForMute.CurrentEpoch())
+		}
 	}
 	c.state.SetMedia(control.MediaMuted)
 	if c.cb.OnPTTChanged != nil {
@@ -569,6 +575,9 @@ func (c *SessionCore) SetPrivacyPaused(paused bool) {
 	specCache = c.specObsCache
 	pauseCB = c.onPrivacyPaused
 	c.opMu.Unlock()
+	if eng != nil {
+		eng.SetProviderPrivacyPaused(paused)
+	}
 	if paused {
 		if specCache != nil {
 			specCache.Invalidate()
@@ -579,8 +588,14 @@ func (c *SessionCore) SetPrivacyPaused(paused bool) {
 			clear(c.hfFrames[i].PCM16)
 		}
 		c.hfFrames = nil
+		c.hfLastObsAt = time.Time{}
+		c.hfStreamTurnID = ""
 		if c.sleepWake != nil {
+			sleeping := c.sleepWake.State() != media.VoiceAwake
 			c.sleepWake.Clear()
+			if sleeping {
+				c.sleepWake.EnterSleep(c.nowFn())
+			}
 		}
 		if c.ledger != nil && pol != nil && eng != nil {
 			c.ledger.Record(pol.SessionID(), eng.CurrentEpoch(), tutor.LedgerPrivacyPaused, "", "privacy_pause", 0, 1)
@@ -760,7 +775,7 @@ func (c *SessionCore) startHandsFreeInternal(allowWhileTransitioning bool) error
 
 	c.opMu.Lock()
 	sessionValid := !c.closed && (allowWhileTransitioning || !c.transitioning) && c.activeEngine == eng && c.activePolicy != nil && c.activePolicy.SessionID() == sid
-	if !sessionValid {
+	if !sessionValid || c.isPrivacyPaused(pol) {
 		c.opMu.Unlock()
 		if c.rollbackHandsFreeLease(token, gen, loopCancel) {
 			c.mic.Abort()
@@ -778,6 +793,10 @@ func (c *SessionCore) startHandsFreeInternal(allowWhileTransitioning bool) error
 			c.mic.Abort()
 		}
 		return ErrPTTBlockedSafety
+	}
+	// Resume the provider before the consumer can deliver its first frame.
+	if eng.SupportsContinuousAudioStream() && !c.isPrivacyPaused(pol) {
+		eng.SetMicMutedHint(loopCtx, false)
 	}
 	c.launchHandsFreeLoop(loopCtx, frames, gen, sid)
 	c.opMu.Unlock()
@@ -834,6 +853,10 @@ func (c *SessionCore) StartHandsFreeConsumer(ctx context.Context, frames <-chan 
 	}
 	c.hfCancel = loopCancel
 	c.pttMu.Unlock()
+	// Resume the provider before the consumer can deliver its first frame.
+	if eng.SupportsContinuousAudioStream() && !c.isPrivacyPaused(pol) {
+		eng.SetMicMutedHint(loopCtx, false)
+	}
 	c.launchHandsFreeLoop(loopCtx, frames, gen, sid)
 	c.opMu.Unlock()
 	c.state.SetMedia(control.MediaListening)
@@ -1023,6 +1046,7 @@ func (c *SessionCore) HandleSystemLockOrSleep() bool {
 	c.resetHandsFreeBuffers(ep)
 	if eng != nil {
 		eng.SetMicMutedHint(context.Background(), true)
+		eng.AbortDuplexTurn(true)
 	}
 	if c.state != nil {
 		c.state.SetMedia(control.MediaMuted)
@@ -1091,6 +1115,8 @@ func (c *SessionCore) CheckIdlePowerState(now time.Time) (enteredSleep bool, tim
 				c.mic.Abort()
 			}
 			eng.SetMicMutedHint(context.Background(), true)
+			eng.AbortDuplexTurn(true)
+			c.resetHandsFreeBuffers(eng.CurrentEpoch())
 			if c.state != nil {
 				c.state.SetMedia(control.MediaMuted)
 			}
@@ -1121,6 +1147,7 @@ func (c *SessionCore) CheckIdlePowerState(now time.Time) (enteredSleep bool, tim
 			c.pttMu.Unlock()
 			c.resetHandsFreeBuffers(eng.CurrentEpoch())
 			eng.SetMicMutedHint(context.Background(), true)
+			eng.AbortDuplexTurn(true)
 			if led != nil {
 				led.Record(pol.SessionID(), eng.CurrentEpoch(), tutor.LedgerVoiceSleep, "", "idle_sleep", idleDur.Milliseconds(), 1)
 			}
@@ -1356,15 +1383,17 @@ func (c *SessionCore) FeedHandsFreeFrame(ctx context.Context, epoch uint64, pcm1
 				c.hfStreamTurnID = ""
 			}
 			// Drain any wake pre-roll frames captured during prior VADNoChange frames (Astra P2 #11).
-			var bufferedWake []tutor.AudioFrame
-			if len(c.hfFrames) > 0 {
-				bufferedWake = slices.Clone(c.hfFrames)
-				for i := range c.hfFrames {
-					clear(c.hfFrames[i].PCM16)
-				}
-				c.hfFrames = nil
-			}
+			// Transfer ownership. A shallow slice copy would still alias the PCM buffers.
+			bufferedWake := c.hfFrames
+			c.hfFrames = nil
 			c.hfMu.Unlock()
+			if len(bufferedWake) > 0 {
+				defer func() {
+					for _, bf := range bufferedWake {
+						clear(bf.PCM16)
+					}
+				}()
+			}
 
 			obsPtr, obsSrc := c.captureDuplexObservationIfDue(ctx, *pol, eng, sandbox, epoch)
 			var lastTurnID string
@@ -1376,7 +1405,6 @@ func (c *SessionCore) FeedHandsFreeFrame(ctx context.Context, epoch uint64, pcm1
 					attachedObs = true
 				}
 				tid, err := eng.StreamAudioFrame(ctx, bf, fObs, obsSrc)
-				clear(bf.PCM16)
 				if err != nil {
 					return dec, "", err
 				}
@@ -1918,6 +1946,12 @@ func (w *localSTTProviderWrapper) SubmitTurn(ctx context.Context, in realtime.Tu
 func (w *localSTTProviderWrapper) CancelTurn(ctx context.Context, prevEpoch, newEpoch uint64) error {
 	w.AbortSpeculative()
 	return w.inner.CancelTurn(ctx, prevEpoch, newEpoch)
+}
+
+func (w *localSTTProviderWrapper) SetPrivacyPaused(paused bool) {
+	if p, ok := w.inner.(interface{ SetPrivacyPaused(bool) }); ok {
+		p.SetPrivacyPaused(paused)
+	}
 }
 
 func (w *localSTTProviderWrapper) SendMuteHint(ctx context.Context, muted bool) error {

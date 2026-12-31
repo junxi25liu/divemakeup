@@ -1480,6 +1480,8 @@ func localizedSettingsError(lang Language, err error) string {
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case errors.Is(err, config.ErrMiniCPMModelMismatch):
+		return v050Label(lang, "minicpm_model_mismatch")
 	case strings.Contains(msg, "workspace_id"):
 		return c.ErrWorkspaceID
 	case strings.Contains(msg, "qwen region"):

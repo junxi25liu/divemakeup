@@ -118,3 +118,21 @@ func TestMiniCPMConfigValidationEndpointPolicyAndSecrets(t *testing.T) {
 		t.Fatal("expected PolicyHash to differ when MiniCPMEndpoint changes")
 	}
 }
+
+func TestMiniCPMSessionIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		message  string
+		mismatch bool
+	}{
+		{`{"type":"session.created"}`, false},
+		{`{"model":"minicpm-o-5.5"}`, false},
+		{`{"model":"MiniCPM-o-4.5"}`, true},
+		{`{"session":{"model_id":"MiniCPM-o-4.5"}}`, true},
+		{`{"model":"MiniCPM-o-5.5","payload":{"model":"MiniCPM-o-4.5"}}`, true},
+	} {
+		err := VerifyMiniCPMSessionModel("MiniCPM-o-5.5", []byte(tc.message))
+		if tc.mismatch && !errors.Is(err, ErrMiniCPMModelMismatch) || !tc.mismatch && err != nil {
+			t.Errorf("model check for %s: %v", tc.message, err)
+		}
+	}
+}

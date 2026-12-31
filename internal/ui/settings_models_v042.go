@@ -1981,7 +1981,7 @@ func decisionActiveModelSummary(st *SettingsState) string {
 // Detail Pane 1: Primary Model (REQUIRED)
 // ============================================================================
 func renderPrimaryDetailPane(ctx *ui.Context, state *SettingsState, lang Language, c Copy) {
-	ui.Column().Style(styleCard, s.Padding(s.Pad(14, 16)), s.Gap(9)).Children(func() {
+	ui.Column().Style(styleCard, s.Padding(s.Pad(10, 16)), s.Gap(5)).Children(func() {
 		// Header with explicit REQUIRED badge
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text(v050Label(lang, "rail_primary")).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(tokInkPrimary))
@@ -4449,6 +4449,9 @@ func runPrimaryConnectionProbe(ctx *ui.Context, state *SettingsState, c Copy) {
 				return
 			}
 			res := fmt.Sprintf("✓ %s (%d ms)", curC.SettingsTestConnOK, lat.Milliseconds())
+			if probeCfg.Provider.Active == config.ProviderMiniCPM {
+				res += " · " + v050Label(state.Lang.Get(), "minicpm_probe_hint")
+			}
 			if state.hasUnsavedPrimaryDraftChanges() {
 				res += " · " + v0711Label(state.Lang.Get(), "settings_probe_unsaved_hint")
 			}

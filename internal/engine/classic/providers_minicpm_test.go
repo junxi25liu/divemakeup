@@ -3,6 +3,7 @@ package classic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/web-casa/divemakeup/internal/config"
 	"github.com/web-casa/divemakeup/internal/domain"
 )
 
@@ -150,5 +152,35 @@ func TestMiniCPMClassicPlannerEndToEndCrossUnitAndKeyIsolation(t *testing.T) {
 	}
 	if gotFrameCount != 1 {
 		t.Fatalf("expected exactly 1 omni video frame, got %d", gotFrameCount)
+	}
+}
+
+func TestMiniCPMPlannerStopsBeforePromptOnModelMismatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+		if _, _, err := c.Read(ctx); err != nil {
+			return
+		}
+		if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"session.created","session":{"model":"MiniCPM-o-4.5"}}`)); err != nil {
+			return
+		}
+		_, b, err := c.Read(ctx)
+		if err == nil && !strings.Contains(string(b), "session.close") {
+			t.Error("planner sent input despite model mismatch")
+		}
+	}))
+	defer srv.Close()
+	planner, err := NewMiniCPMPlanner(MiniCPMPlannerConfig{Endpoint: "ws" + strings.TrimPrefix(srv.URL, "http") + "/backend", Model: "MiniCPM-o-5.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer planner.Close()
+	if _, err := planner.Plan(t.Context(), PlanRequest{}); !errors.Is(err, config.ErrMiniCPMModelMismatch) {
+		t.Fatalf("expected model mismatch, got %v", err)
 	}
 }
