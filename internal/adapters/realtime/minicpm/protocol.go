@@ -1,14 +1,15 @@
 // Package minicpm implements Dive Makeup's pure-Go, zero-MyGo, read-only real-time multimodal
 // full-duplex Tutor provider for OpenBMB MiniCPM-o 5.5 (semantic-v5 WebSocket protocol).
 //
-// Wire protocol invariants (verified against OpenBMB/CPM-o-Desktop & llama.cpp-omni):
-//   - Handshake: gateway (/v1/realtime) emits session.queue_done before session.init -> session.created;
-//     direct llama-omni-server (/backend) accepts session.init immediately on open.
+// Wire protocol invariants (verified against ModelBest official semantic-v5 docs & CPM-o-Desktop):
+//   - Handshake: sends session.init immediately on open and waits for session.created
+//     (gracefully ignoring optional legacy session.queued/session.queue_done frames).
 //   - Input framing: 16 kHz mono float32 LE base64 audio in exact 1.0s units (16,000 samples = 64,000 bytes).
-//   - Omni video slot: every input.append unit carries video_frames of length 1 (raw base64 JPEG,
-//     falling back to a valid 1x1 black placeholder JPEG when no screen frame is available yet).
+//   - Input mode: "omni" when screen sharing is active (every input.append carries video_frames of length 1),
+//     or "audio" when screen sharing is disabled or URL specifies ?mode=audio (omitting video_frames).
 //   - Output audio: 24 kHz mono float32 LE base64 in response.spoken.delta.audio, converted to PCM16LE.
-//   - Barge-in: sticky force_listen: true flag on the next emitted input.append unit.
+//   - Barge-in: sticky force_listen: true flag on the next emitted input.append unit (never carrying cached screenshots).
+//   - Security: keyless loopback/LAN isolation (stored cloud API key is NEVER read or sent to local/LAN endpoints).
 //   - Read-only M1 tool allowlist: annotate_screen ONLY.
 package minicpm
 
@@ -45,10 +46,11 @@ const (
 	UnitPCM16Bytes     = UnitSamples * 2
 	UnitFloat32Bytes   = UnitSamples * 4
 
-	MaxImageBase64Bytes   = 512 * 1024
-	DefaultReadLimitBytes = int64(8 * 1024 * 1024)
-	MaxToolArgsBytes      = 64 * 1024
-	MaxToolCallsPerTurn   = 16
+	MaxImageBase64Bytes      = 512 * 1024
+	DefaultReadLimitBytes    = int64(8 * 1024 * 1024)
+	MaxToolArgsBytes         = 64 * 1024
+	MaxToolCallsPerTurn      = 16
+	maxAutoClockUnitsPerTurn = 16
 
 	defaultDialTimeout      = 15 * time.Second
 	defaultHandshakeTimeout = 15 * time.Second
@@ -84,10 +86,12 @@ var (
 var (
 	placeholderJPEGOnce sync.Once
 	placeholderJPEGB64  string
+	silenceAudioOnce    sync.Once
+	silenceAudioB64     string
 )
 
 // VideoSlotPlaceholderJPEGBase64 returns a valid 1x1 pure-black JPEG (raw base64, no data: prefix)
-// so every omni input.append unit strictly satisfies len(video_frames) == 1.
+// used strictly as a privacy-safe empty frame when omni mode requires video_frames of length 1.
 func VideoSlotPlaceholderJPEGBase64() string {
 	placeholderJPEGOnce.Do(func() {
 		img := image.NewRGBA(image.Rect(0, 0, 1, 1))
@@ -99,8 +103,15 @@ func VideoSlotPlaceholderJPEGBase64() string {
 	return placeholderJPEGB64
 }
 
+func silenceFloat32Base64() string {
+	silenceAudioOnce.Do(func() {
+		silenceAudioB64 = base64.StdEncoding.EncodeToString(make([]byte, UnitFloat32Bytes))
+	})
+	return silenceAudioB64
+}
+
 // isDirectBackendURL reports whether rawURL targets llama-omni-server's direct /backend WebSocket
-// (which skips session.queue_done and omits the "input." prefix on tool_result / standalone_event).
+// (which omits the "input." prefix on tool_result / standalone_event).
 func isDirectBackendURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -108,6 +119,34 @@ func isDirectBackendURL(rawURL string) bool {
 	}
 	p := strings.TrimRight(strings.ToLower(u.Path), "/")
 	return p == "/backend" || strings.HasSuffix(p, "/backend")
+}
+
+// isAudioOnlyURL reports whether rawURL explicitly requests ?mode=audio.
+func isAudioOnlyURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(u.Query().Get("mode")), "audio")
+}
+
+// buildDialURLWithModel sets ?model=<model> on gateway/cloud WebSocket URLs (overwriting any
+// stale ?model= so URL query, X-MiniCPM-Model header, and session.init.payload.model never
+// conflict), while leaving direct /backend paths unmodified.
+func buildDialURLWithModel(rawURL, model string) string {
+	trimmedURL := strings.TrimSpace(rawURL)
+	trimmedModel := strings.TrimSpace(model)
+	if trimmedURL == "" || trimmedModel == "" || isDirectBackendURL(trimmedURL) {
+		return trimmedURL
+	}
+	u, err := url.Parse(trimmedURL)
+	if err != nil {
+		return trimmedURL
+	}
+	q := u.Query()
+	q.Set("model", trimmedModel)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // PCM16ToFloat32LE converts little-endian signed 16-bit PCM bytes into little-endian IEEE-754 float32
@@ -180,26 +219,36 @@ func DecodeAudioPayloadToPCM16(b64, formatHint string) ([]byte, error) {
 type framedUnit struct {
 	InputID     string
 	AudioBase64 string
-	SampleRate  int
-	VideoFrames []string
+	VideoFrames []string // Length 1 in omni mode, omitted (nil) in audio-only mode.
 	ForceListen bool
 }
 
 // UnitFramer buffers incoming 16 kHz PCM16LE audio into exact 1.0-second (16,000-sample)
-// float32 LE units paired with a single JPEG video slot and sticky force_listen barge-in latching.
+// float32 LE units paired with an optional JPEG video slot and sticky force_listen barge-in latching.
 type UnitFramer struct {
 	mu                 sync.Mutex
 	bufPCM16           []byte
 	seq                uint64
 	forceListenPending bool
 	latestFrameB64     string
+	audioOnly          bool
 }
 
-// NewUnitFramer creates a fresh 1-second semantic-v5 unit framer.
+// NewUnitFramer creates a fresh 1-second semantic-v5 unit framer (omni mode by default).
 func NewUnitFramer() *UnitFramer {
 	return &UnitFramer{
 		bufPCM16: make([]byte, 0, UnitPCM16Bytes*2),
 	}
+}
+
+// SetAudioOnly toggles audio-only framing (omitting video_frames on every unit).
+func (f *UnitFramer) SetAudioOnly(audioOnly bool) {
+	f.mu.Lock()
+	f.audioOnly = audioOnly
+	if audioOnly {
+		f.latestFrameB64 = ""
+	}
+	f.mu.Unlock()
 }
 
 // SetLatestJPEG updates the cached screen JPEG (raw base64) used for subsequent omni video slots.
@@ -212,7 +261,9 @@ func (f *UnitFramer) SetLatestJPEG(jpegBytes []byte) {
 		return
 	}
 	f.mu.Lock()
-	f.latestFrameB64 = b64
+	if !f.audioOnly {
+		f.latestFrameB64 = b64
+	}
 	f.mu.Unlock()
 }
 
@@ -223,14 +274,37 @@ func (f *UnitFramer) SetForceListen() {
 	f.mu.Unlock()
 }
 
-// ClearPendingAudio discards buffered partial audio (e.g. on CancelTurn) without dropping force_listen.
+// ClearPendingAudio discards buffered partial audio without altering cached JPEG or force_listen.
 func (f *UnitFramer) ClearPendingAudio() {
 	f.mu.Lock()
+	clear(f.bufPCM16)
 	f.bufPCM16 = f.bufPCM16[:0]
 	f.mu.Unlock()
 }
 
-func (f *UnitFramer) currentFrameLocked(overrideJPEG []byte) string {
+// ClearCachedJPEG wipes any cached screenshot immediately (e.g. privacy pause, mute, or revocation).
+func (f *UnitFramer) ClearCachedJPEG() {
+	f.mu.Lock()
+	f.latestFrameB64 = ""
+	f.mu.Unlock()
+}
+
+// ClearAll wipes both buffered PCM16 audio and cached screenshot (fail-closed privacy boundary).
+func (f *UnitFramer) ClearAll() {
+	f.mu.Lock()
+	clear(f.bufPCM16)
+	f.bufPCM16 = f.bufPCM16[:0]
+	f.latestFrameB64 = ""
+	f.mu.Unlock()
+}
+
+func (f *UnitFramer) currentVideoFramesLocked(overrideJPEG []byte, placeholderOnly bool) []string {
+	if f.audioOnly {
+		return nil
+	}
+	if placeholderOnly {
+		return []string{VideoSlotPlaceholderJPEGBase64()}
+	}
 	if len(overrideJPEG) > 0 {
 		b64 := base64.StdEncoding.EncodeToString(overrideJPEG)
 		if len(b64) <= MaxImageBase64Bytes {
@@ -238,21 +312,25 @@ func (f *UnitFramer) currentFrameLocked(overrideJPEG []byte) string {
 		}
 	}
 	if f.latestFrameB64 != "" {
-		return f.latestFrameB64
+		return []string{f.latestFrameB64}
 	}
-	return VideoSlotPlaceholderJPEGBase64()
+	return []string{VideoSlotPlaceholderJPEGBase64()}
 }
 
-func (f *UnitFramer) emitUnitLocked(pcm16Full []byte, frameB64 string) framedUnit {
+func (f *UnitFramer) emitUnitLocked(pcm16Full []byte, videoFrames []string) framedUnit {
 	f.seq++
 	fl := f.forceListenPending
 	f.forceListenPending = false
-	f32 := PCM16ToFloat32LE(pcm16Full)
+	var audioB64 string
+	if pcm16Full == nil {
+		audioB64 = silenceFloat32Base64()
+	} else {
+		audioB64 = base64.StdEncoding.EncodeToString(PCM16ToFloat32LE(pcm16Full))
+	}
 	return framedUnit{
 		InputID:     fmt.Sprintf("unit_%06d", f.seq),
-		AudioBase64: base64.StdEncoding.EncodeToString(f32),
-		SampleRate:  InputSampleRateHz,
-		VideoFrames: []string{frameB64},
+		AudioBase64: audioB64,
+		VideoFrames: videoFrames,
 		ForceListen: fl,
 	}
 }
@@ -262,38 +340,61 @@ func (f *UnitFramer) PushPCM16(pcm16 []byte, overrideJPEG []byte) []framedUnit {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	frameB64 := f.currentFrameLocked(overrideJPEG)
+	videoFrames := f.currentVideoFramesLocked(overrideJPEG, false)
 	if len(pcm16) > 0 {
-		// Ensure even byte count (whole int16 samples).
 		usable := len(pcm16) &^ 1
 		f.bufPCM16 = append(f.bufPCM16, pcm16[:usable]...)
 	}
 
 	var units []framedUnit
 	for len(f.bufPCM16) >= UnitPCM16Bytes {
-		units = append(units, f.emitUnitLocked(f.bufPCM16[:UnitPCM16Bytes], frameB64))
+		units = append(units, f.emitUnitLocked(f.bufPCM16[:UnitPCM16Bytes], videoFrames))
 		remaining := copy(f.bufPCM16, f.bufPCM16[UnitPCM16Bytes:])
+		clear(f.bufPCM16[remaining:])
 		f.bufPCM16 = f.bufPCM16[:remaining]
 	}
 	return units
 }
 
 // Flush zero-pads any remaining partial audio to exact 1.0s and emits one unit.
-// If forceEmitIfEmpty is true and no partial audio is buffered, emits a 1.0s silence unit
-// (used to clock text-only turns and immediate force_listen barge-in interrupts).
+// If forceEmitIfEmpty is true and no partial audio is buffered, emits a 1.0s silence unit.
 func (f *UnitFramer) Flush(overrideJPEG []byte, forceEmitIfEmpty bool) *framedUnit {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	frameB64 := f.currentFrameLocked(overrideJPEG)
-	if len(f.bufPCM16) == 0 && !forceEmitIfEmpty {
-		return nil
+	videoFrames := f.currentVideoFramesLocked(overrideJPEG, false)
+	if len(f.bufPCM16) == 0 {
+		if !forceEmitIfEmpty {
+			return nil
+		}
+		u := f.emitUnitLocked(nil, videoFrames)
+		return &u
 	}
 	padded := make([]byte, UnitPCM16Bytes)
 	copy(padded, f.bufPCM16)
+	clear(f.bufPCM16)
 	f.bufPCM16 = f.bufPCM16[:0]
-	u := f.emitUnitLocked(padded, frameB64)
+	u := f.emitUnitLocked(padded, videoFrames)
 	return &u
+}
+
+// EmitPrivacySafeInterruptUnit emits a 1.0s silence unit carrying force_listen: true and NEVER
+// attaches any cached desktop screenshot (using placeholder JPEG in omni mode or omitting in audio mode).
+func (f *UnitFramer) EmitPrivacySafeInterruptUnit() framedUnit {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forceListenPending = true
+	videoFrames := f.currentVideoFramesLocked(nil, true)
+	return f.emitUnitLocked(nil, videoFrames)
+}
+
+// EmitSilenceClockUnit emits a 1.0s zero-audio continuation unit for cross-unit model generation
+// (reusing the latest permitted frame or placeholder in omni mode, without consuming buffered speech).
+func (f *UnitFramer) EmitSilenceClockUnit() framedUnit {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	videoFrames := f.currentVideoFramesLocked(nil, false)
+	return f.emitUnitLocked(nil, videoFrames)
 }
 
 // --- semantic-v5 Outbound Wire Payloads ---
@@ -345,38 +446,47 @@ func annotateScreenToolSchema() map[string]any {
 	}
 }
 
-func buildSessionInitPayload(instructions string, generateAudio bool) ([]byte, error) {
-	msg := map[string]any{
-		"type": "session.init",
-		"payload": map[string]any{
-			"protocol_version": ProtocolVersion,
-			"mode":             "full_duplex",
-			"input_mode":       "omni",
-			"fc_duplex":        true,
-			"generate_audio":   generateAudio,
-			"system": map[string]any{
-				"segments": []map[string]any{
-					{"kind": "text", "text": instructions},
-				},
-				"tools": []map[string]any{
-					annotateScreenToolSchema(),
-				},
+func buildSessionInitPayload(model, instructions, inputMode string, generateAudio bool) ([]byte, error) {
+	if inputMode != "audio" {
+		inputMode = "omni"
+	}
+	payload := map[string]any{
+		"protocol_version": ProtocolVersion,
+		"mode":             "full_duplex",
+		"input_mode":       inputMode,
+		"fc_duplex":        true,
+		"generate_audio":   generateAudio,
+		"system": map[string]any{
+			"segments": []map[string]any{
+				{"kind": "text", "text": instructions},
+			},
+			"tools": []map[string]any{
+				annotateScreenToolSchema(),
 			},
 		},
+	}
+	if m := strings.TrimSpace(model); m != "" {
+		payload["model"] = m
+	}
+	msg := map[string]any{
+		"type":    "session.init",
+		"payload": payload,
 	}
 	return json.Marshal(msg)
 }
 
 func buildInputAppendPayload(u framedUnit) ([]byte, error) {
+	inputObj := map[string]any{
+		"input_id":     u.InputID,
+		"audio_base64": u.AudioBase64,
+		"force_listen": u.ForceListen,
+	}
+	if len(u.VideoFrames) > 0 {
+		inputObj["video_frames"] = u.VideoFrames
+	}
 	msg := map[string]any{
-		"type": "input.append",
-		"input": map[string]any{
-			"input_id":     u.InputID,
-			"audio_base64": u.AudioBase64,
-			"sample_rate":  u.SampleRate,
-			"video_frames": u.VideoFrames,
-			"force_listen": u.ForceListen,
-		},
+		"type":  "input.append",
+		"input": inputObj,
 	}
 	return json.Marshal(msg)
 }

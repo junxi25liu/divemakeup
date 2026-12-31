@@ -140,9 +140,6 @@ func TestUnitFramerExact1sUnitsPlaceholderAndStickyForceListen(t *testing.T) {
 	if !u0.ForceListen {
 		t.Fatal("expected sticky force_listen=true on first emitted unit")
 	}
-	if u0.SampleRate != InputSampleRateHz {
-		t.Fatalf("expected sample_rate=%d, got %d", InputSampleRateHz, u0.SampleRate)
-	}
 	if len(u0.VideoFrames) != 1 || u0.VideoFrames[0] == "" {
 		t.Fatalf("expected 1 placeholder JPEG frame, got %d", len(u0.VideoFrames))
 	}
@@ -404,9 +401,12 @@ func TestGatewayFullDuplexLifecycleAudioToolsAndBargeIn(t *testing.T) {
 		t.Fatalf("missing expected events: delta=%v audio=%v batch=%v done=%v", gotDelta, gotAudio, gotBatch, gotDone)
 	}
 
-	// Test MuteHint + Barge-in CancelTurn (must send force_listen: true).
+	// Test MuteHint (mute -> unmute) + active Barge-in CancelTurn (must send force_listen: true).
 	if err := prov.SendMuteHint(ctx, true); err != nil {
-		t.Fatalf("SendMuteHint: %v", err)
+		t.Fatalf("SendMuteHint(true): %v", err)
+	}
+	if err := prov.SendMuteHint(ctx, false); err != nil {
+		t.Fatalf("SendMuteHint(false): %v", err)
 	}
 	if err := prov.CancelTurn(ctx, 1, 2); err != nil {
 		t.Fatalf("CancelTurn: %v", err)
@@ -574,5 +574,409 @@ func TestSecurityRejectsRemotePlaintextWSAndRequiresKeyOnRemoteWSS(t *testing.T)
 	err = prov.Connect(context.Background(), pol)
 	if !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("expected ErrInvalidCredentials for keyless remote wss://, got %v", err)
+	}
+}
+
+func TestModelVersionPropagatedToHandshakeAndSessionInit(t *testing.T) {
+	type capturedReq struct {
+		path        string
+		queryModel  string
+		headerModel string
+		initModel   string
+	}
+	var (
+		mu       sync.Mutex
+		captured []capturedReq
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := capturedReq{
+			path:        r.URL.Path,
+			queryModel:  r.URL.Query().Get("model"),
+			headerModel: r.Header.Get("X-MiniCPM-Model"),
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.SetReadLimit(DefaultReadLimitBytes)
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		if !strings.HasSuffix(r.URL.Path, "/backend") {
+			_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.queue_done"}`))
+		}
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch msg["type"] {
+			case "session.init":
+				payload, _ := msg["payload"].(map[string]any)
+				rec.initModel, _ = payload["model"].(string)
+				mu.Lock()
+				captured = append(captured, rec)
+				mu.Unlock()
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.created","session_id":"s-ver"}`))
+			case "session.close":
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.closed"}`))
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	baseWS := "ws" + strings.TrimPrefix(srv.URL, "http")
+	cases := []struct {
+		endpoint  string
+		model     string
+		wantQuery string
+	}{
+		{endpoint: baseWS + "/v1/realtime", model: "MiniCPM-o-4.5", wantQuery: "MiniCPM-o-4.5"},
+		{endpoint: baseWS + "/v1/realtime", model: "MiniCPM-o-5.5", wantQuery: "MiniCPM-o-5.5"},
+		{endpoint: baseWS + "/backend", model: "MiniCPM-o-4.5", wantQuery: ""},
+	}
+
+	for _, tc := range cases {
+		cfg := config.DefaultConfig()
+		cfg.Provider.Active = config.ProviderMiniCPM
+		cfg.Provider.MiniCPMEndpoint = tc.endpoint
+		cfg.Provider.MiniCPMModel = tc.model
+		cfg.Share = config.ShareConfig{
+			DefaultShareMode:     domain.SharePinnedDisplay,
+			AuthorizedDisplayIDs: []string{"disp-1"},
+		}
+		pol, err := config.BuildSessionPolicy(config.SessionPolicyInput{
+			Config:          cfg,
+			SessionID:       "sess-ver-" + tc.model,
+			Epoch:           1,
+			PinnedDisplayID: "disp-1",
+			MicAllowed:      true,
+			CreatedAt:       time.Now(),
+		})
+		if err != nil {
+			t.Fatalf("BuildSessionPolicy(%s): %v", tc.model, err)
+		}
+		prov, err := NewProvider(Options{})
+		if err != nil {
+			t.Fatalf("NewProvider: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := prov.Connect(ctx, pol); err != nil {
+			cancel()
+			t.Fatalf("Connect(%s, %s): %v", tc.endpoint, tc.model, err)
+		}
+		<-prov.Events()
+		_ = prov.Close()
+		cancel()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 3 {
+		t.Fatalf("expected 3 captured handshakes, got %d", len(captured))
+	}
+	for i, tc := range cases {
+		got := captured[i]
+		if got.initModel != tc.model || got.headerModel != tc.model || got.queryModel != tc.wantQuery {
+			t.Fatalf("case %d (%s @ %s): got %+v, want init=%q header=%q query=%q", i, tc.model, tc.endpoint, got, tc.model, tc.model, tc.wantQuery)
+		}
+	}
+}
+
+func TestStreamingFullDuplexAudioShipsBeforeFlushAndReceivesLiveReply(t *testing.T) {
+	unitReceivedCh := make(chan int, 8)
+	var (
+		mu        sync.Mutex
+		unitCount int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.SetReadLimit(DefaultReadLimitBytes)
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.queue_done"}`))
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch msg["type"] {
+			case "session.init":
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.created","session_id":"duplex-1"}`))
+			case "input.append":
+				inp, _ := msg["input"].(map[string]any)
+				inID, _ := inp["input_id"].(string)
+				mu.Lock()
+				unitCount++
+				idx := unitCount
+				mu.Unlock()
+				started, _ := json.Marshal(map[string]any{"type": "response.unit.started", "unit_index": idx, "input_id": inID})
+				_ = conn.Write(ctx, websocket.MessageText, started)
+				if idx == 1 {
+					// Model responds immediately upon receiving the first 1.0s streamed unit (before Flush!).
+					delta, _ := json.Marshal(map[string]any{
+						"type":  "response.spoken.delta",
+						"steps": []map[string]any{{"kind": "text", "text": "边听边答"}},
+						"audio": makeFloat32LEBase64([]float32{0.1, -0.1}),
+					})
+					_ = conn.Write(ctx, websocket.MessageText, delta)
+				}
+				committed, _ := json.Marshal(map[string]any{"type": "response.unit.committed", "unit_index": idx})
+				_ = conn.Write(ctx, websocket.MessageText, committed)
+				unitReceivedCh <- idx
+			case "session.close":
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.closed"}`))
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/realtime"
+	pol := makeTestPolicy(t, wsURL, false)
+	prov, err := NewProvider(Options{})
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	if !prov.Capabilities().SupportsContinuousAudioStream {
+		t.Fatal("expected SupportsContinuousAudioStream=true")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := prov.Connect(ctx, pol); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() { _ = prov.Close() }()
+	<-prov.Events() // EventSessionReady
+
+	obs := &domain.ObservationSnapshot{
+		ObservationID: "obs-stream-1",
+		EncodedJPEG:   makeTestJPEG(t, 8, 8),
+		Layout: domain.CompositionLayout{
+			EncodedSize: domain.Size{Width: 1280, Height: 720},
+			Tiles:       []domain.DisplayTransform{{DisplayID: "disp-1"}},
+		},
+	}
+
+	// Stream 50 chunks of 20ms (320 samples each = 1.0s total) WITHOUT calling FlushDuplexAudio!
+	chunk20ms := makeTestPCM16(320, 1500)
+	for i := 0; i < 50; i++ {
+		var frameObs *domain.ObservationSnapshot
+		if i == 0 {
+			frameObs = obs
+		}
+		if err := prov.StreamDuplexAudio(ctx, 1, "turn-duplex-1", chunk20ms, frameObs); err != nil {
+			t.Fatalf("StreamDuplexAudio(%d): %v", i, err)
+		}
+	}
+
+	// Server MUST receive unit #1 BEFORE FlushDuplexAudio is ever called!
+	select {
+	case idx := <-unitReceivedCh:
+		if idx != 1 {
+			t.Fatalf("expected unit 1, got %d", idx)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for streamed 1s unit before flush")
+	}
+
+	// Live reply delta must arrive while user is still speaking (no Flush yet).
+	gotText, gotAudio := false, false
+	deadline := time.After(2 * time.Second)
+	for !gotText || !gotAudio {
+		select {
+		case ev := <-prov.Events():
+			if ev.Kind == realtime.EventTranscriptDelta && ev.Text == "边听边答" {
+				gotText = true
+			}
+			if ev.Kind == realtime.EventAudioDelta && len(ev.AudioPCM16) == 4 {
+				gotAudio = true
+			}
+		case <-deadline:
+			t.Fatalf("expected live transcript+audio before flush (text=%v audio=%v)", gotText, gotAudio)
+		}
+	}
+
+	// Stream 10 more 20ms chunks (200ms tail) and flush -> unit #2 ships immediately!
+	for i := 0; i < 10; i++ {
+		if err := prov.StreamDuplexAudio(ctx, 1, "turn-duplex-1", chunk20ms, nil); err != nil {
+			t.Fatalf("StreamDuplexAudio tail: %v", err)
+		}
+	}
+	if err := prov.FlushDuplexAudio(ctx, 1, "turn-duplex-1", nil); err != nil {
+		t.Fatalf("FlushDuplexAudio: %v", err)
+	}
+	select {
+	case idx := <-unitReceivedCh:
+		if idx != 2 {
+			t.Fatalf("expected flushed tail unit 2, got %d", idx)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for flushed tail unit 2")
+	}
+}
+
+func TestOfficialNoQueueDoneHandshakeLoopbackKeyIsolationAndCrossUnitClocking(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		gotAuthHeader   string
+		gotInterruptImg string
+		unitsSeen       int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuthHeader = r.Header.Get("Authorization")
+		mu.Unlock()
+
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.SetReadLimit(DefaultReadLimitBytes)
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		// Official /v1/realtime sends NO session.queue_done; immediately expects session.init!
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch msg["type"] {
+			case "session.init":
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.created","session_id":"official-no-queue"}`))
+			case "input.append":
+				inp, _ := msg["input"].(map[string]any)
+				inID, _ := inp["input_id"].(string)
+				fl, _ := inp["force_listen"].(bool)
+				vf, _ := inp["video_frames"].([]any)
+				mu.Lock()
+				unitsSeen++
+				idx := unitsSeen
+				if fl && len(vf) > 0 {
+					gotInterruptImg, _ = vf[0].(string)
+				}
+				mu.Unlock()
+
+				started, _ := json.Marshal(map[string]any{"type": "response.unit.started", "unit_index": idx, "input_id": inID})
+				_ = conn.Write(ctx, websocket.MessageText, started)
+				if !fl {
+					if idx == 1 {
+						// First unit emits partial text + slot_eos (NOT turn_eos yet!)
+						_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.spoken.delta","steps":[{"kind":"text","text":"第一段"}]}`))
+						_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.spoken.end","reason":"slot_eos"}`))
+					} else if idx == 2 {
+						// Second auto-clocked silence unit finishes the multi-unit reply!
+						_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.spoken.delta","steps":[{"kind":"text","text":"第二段"}]}`))
+						_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.spoken.end","reason":"turn_eos"}`))
+					}
+				}
+				committed, _ := json.Marshal(map[string]any{"type": "response.unit.committed", "unit_index": idx})
+				_ = conn.Write(ctx, websocket.MessageText, committed)
+			case "session.close":
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.closed"}`))
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	// Seed a stored cloud API key in Secrets: loopback endpoint MUST NEVER send it!
+	secrets := config.NewMemorySecretStore()
+	if err := secrets.Set(config.SecretKeyMiniCPMAPIKey, []byte("sk-cloud-secret-must-never-leak")); err != nil {
+		t.Fatalf("secrets.Set: %v", err)
+	}
+
+	// Pass a stale ?model=old-model in endpoint URL; buildDialURLWithModel must overwrite it cleanly.
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/realtime?model=stale-model"
+	pol := makeTestPolicy(t, wsURL, false)
+	prov, err := NewProvider(Options{Secrets: secrets})
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := prov.Connect(ctx, pol); err != nil {
+		t.Fatalf("Connect without session.queue_done failed: %v", err)
+	}
+	<-prov.Events() // EventSessionReady
+
+	// Submit 1 text turn with real screenshot -> must auto-clock unit #2 after slot_eos to reach turn_eos!
+	screenJPG := makeTestJPEG(t, 8, 8)
+	if err := prov.SubmitTurn(ctx, realtime.TurnInput{
+		Epoch:  1,
+		TurnID: "turn-multi-1",
+		Text:   "跨单元回复测试",
+		Observation: &domain.ObservationSnapshot{
+			ObservationID: "obs-secret-screen",
+			EncodedJPEG:   screenJPG,
+			Layout: domain.CompositionLayout{
+				EncodedSize: domain.Size{Width: 1280, Height: 720},
+				Tiles:       []domain.DisplayTransform{{DisplayID: "disp-1"}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SubmitTurn: %v", err)
+	}
+
+	var fullText string
+	gotComplete := false
+	deadline := time.After(3 * time.Second)
+	for !gotComplete {
+		select {
+		case ev := <-prov.Events():
+			if ev.Kind == realtime.EventTranscriptDone {
+				fullText = ev.Text
+			}
+			if ev.Kind == realtime.EventTurnComplete {
+				gotComplete = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for cross-unit auto-clocked turn_eos")
+		}
+	}
+	if fullText != "第一段第二段" {
+		t.Fatalf("expected combined cross-unit transcript '第一段第二段', got %q", fullText)
+	}
+
+	// CancelTurn MUST NOT leak the previously cached desktop screenshot!
+	if err := prov.CancelTurn(ctx, 1, 2); err != nil {
+		t.Fatalf("CancelTurn: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	_ = prov.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotAuthHeader != "" {
+		t.Fatalf("P0 VIOLATION: stored cloud API key leaked to loopback endpoint: %q", gotAuthHeader)
+	}
+	if gotInterruptImg == base64.StdEncoding.EncodeToString(screenJPG) {
+		t.Fatal("P0 VIOLATION: CancelTurn leaked cached desktop screenshot instead of placeholder JPEG")
+	}
+	if gotInterruptImg != VideoSlotPlaceholderJPEGBase64() {
+		t.Fatalf("expected CancelTurn to carry placeholder JPEG, got len=%d", len(gotInterruptImg))
 	}
 }

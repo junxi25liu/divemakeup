@@ -27,6 +27,7 @@ type ProviderCapabilities struct {
 	SupportsOnDemandTurnImage     bool
 	SupportsContinuousVideo       bool
 	SupportsAudioInput            bool
+	SupportsContinuousAudioStream bool
 	SupportsAudioOutput           bool
 	SupportsStructuredAnnotations bool
 	SupportsSessionResumption     bool
@@ -117,6 +118,14 @@ type TurnInput struct {
 // to prevent upstream audio-idle disconnects (v0.5.1 Codex P1).
 type MuteHintProvider interface {
 	SendMuteHint(ctx context.Context, muted bool) error
+}
+
+// DuplexStreamProvider is an optional interface implemented by full-duplex realtime providers
+// (e.g. MiniCPM-o 5.5 semantic-v5) that stream live microphone PCM16 chunks and periodic
+// privacy-filtered screen observations continuously during speech without waiting for utterance end.
+type DuplexStreamProvider interface {
+	StreamDuplexAudio(ctx context.Context, epoch uint64, turnID string, pcm16 []byte, obs *domain.ObservationSnapshot) error
+	FlushDuplexAudio(ctx context.Context, epoch uint64, turnID string, obs *domain.ObservationSnapshot) error
 }
 
 // Provider abstracts offline Mock, Qwen3.8-Omni-Flash-Realtime, Doubao-Seed-Realtime-1.0, and Gemini 4 Live backends

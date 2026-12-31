@@ -586,6 +586,17 @@ func (c *SessionCore) SetPrivacyPaused(paused bool) {
 			c.ledger.Record(pol.SessionID(), eng.CurrentEpoch(), tutor.LedgerPrivacyPaused, "", "privacy_pause", 0, 1)
 		}
 		c.hfMu.Unlock()
+		if eng != nil {
+			eng.SetMicMutedHint(context.Background(), true)
+			eng.AbortDuplexTurn(true)
+		}
+	} else if eng != nil {
+		c.pttMu.Lock()
+		hfAwake := c.pttLease.Active && c.pttLease.Source == PTTSourceHandsFree && c.pttLease.Mode == MicModeHandsFreeAwake
+		c.pttMu.Unlock()
+		if hfAwake {
+			eng.SetMicMutedHint(context.Background(), false)
+		}
 	}
 	if pauseCB != nil {
 		pauseCB(paused)
@@ -1287,16 +1298,36 @@ func (c *SessionCore) FeedHandsFreeFrame(ctx context.Context, epoch uint64, pcm1
 		c.opMu.Lock()
 		stillEng := c.activeEngine
 		stillPol := c.activePolicy
+		stillSandbox := c.activeSandboxID
 		c.opMu.Unlock()
 		if stillEng != nil && stillPol != nil && !c.isPrivacyPaused(stillPol) && newEpoch > 0 {
 			c.lastActivityNano.Store(c.nowFn().UnixNano())
-			c.hfMu.Lock()
-			c.hfEpoch = newEpoch
-			c.hfFrames = []tutor.AudioFrame{{
+			bargeFrame := tutor.AudioFrame{
 				SessionID: stillPol.SessionID(),
 				Epoch:     newEpoch,
 				PCM16:     slices.Clone(framePCM),
-			}}
+			}
+			if stillEng.SupportsContinuousAudioStream() {
+				c.hfMu.Lock()
+				c.hfEpoch = newEpoch
+				c.hfFrames = nil
+				c.hfLastObsAt = time.Time{}
+				c.hfStreamTurnID = ""
+				if c.ledger != nil {
+					c.ledger.Record(stillPol.SessionID(), newEpoch, tutor.LedgerTurnInterrupted, "", "interrupted", 0, 1)
+				}
+				c.hfMu.Unlock()
+				obsPtr, obsSrc := c.captureDuplexObservationIfDue(ctx, *stillPol, stillEng, stillSandbox, newEpoch)
+				if tid, err := stillEng.StreamAudioFrame(ctx, bargeFrame, obsPtr, obsSrc); err == nil && tid != "" {
+					c.hfMu.Lock()
+					c.hfStreamTurnID = tid
+					c.hfMu.Unlock()
+				}
+				return dec, "", nil
+			}
+			c.hfMu.Lock()
+			c.hfEpoch = newEpoch
+			c.hfFrames = []tutor.AudioFrame{bargeFrame}
 			if c.ledger != nil {
 				c.ledger.Record(stillPol.SessionID(), newEpoch, tutor.LedgerTurnInterrupted, "", "interrupted", 0, 1)
 			}
@@ -1305,11 +1336,95 @@ func (c *SessionCore) FeedHandsFreeFrame(ctx context.Context, epoch uint64, pcm1
 		return dec, "", nil
 	}
 
+	duplexStream := eng.SupportsContinuousAudioStream()
+
 	switch dec.VAD.Transition {
 	case media.VADSpeechStarted, media.VADSpeechContinuing:
 		c.lastActivityNano.Store(c.nowFn().UnixNano())
 		if sched != nil {
 			sched.OnUserEngaged()
+		}
+		if duplexStream {
+			if dec.VAD.Transition == media.VADSpeechStarted && sandbox == "" && c.overlays != nil {
+				c.overlays.NotifyNewTurnStarted()
+			}
+			c.hfMu.Lock()
+			if c.hfEpoch != epoch {
+				c.hfEpoch = epoch
+				c.hfFrames = nil
+				c.hfLastObsAt = time.Time{}
+				c.hfStreamTurnID = ""
+			}
+			// Drain any wake pre-roll frames captured during prior VADNoChange frames (Astra P2 #11).
+			var bufferedWake []tutor.AudioFrame
+			if len(c.hfFrames) > 0 {
+				bufferedWake = slices.Clone(c.hfFrames)
+				for i := range c.hfFrames {
+					clear(c.hfFrames[i].PCM16)
+				}
+				c.hfFrames = nil
+			}
+			c.hfMu.Unlock()
+
+			obsPtr, obsSrc := c.captureDuplexObservationIfDue(ctx, *pol, eng, sandbox, epoch)
+			var lastTurnID string
+			attachedObs := false
+			for _, bf := range bufferedWake {
+				var fObs *domain.ObservationSnapshot
+				if !attachedObs && obsPtr != nil {
+					fObs = obsPtr
+					attachedObs = true
+				}
+				tid, err := eng.StreamAudioFrame(ctx, bf, fObs, obsSrc)
+				clear(bf.PCM16)
+				if err != nil {
+					return dec, "", err
+				}
+				if tid != "" {
+					lastTurnID = tid
+				}
+			}
+			if len(wakeMerged) > 0 {
+				for _, wf := range wakeMerged {
+					var fObs *domain.ObservationSnapshot
+					if !attachedObs && obsPtr != nil {
+						fObs = obsPtr
+						attachedObs = true
+					}
+					tid, err := eng.StreamAudioFrame(ctx, tutor.AudioFrame{
+						SessionID: pol.SessionID(),
+						Epoch:     epoch,
+						PCM16:     slices.Clone(wf.PCM16),
+					}, fObs, obsSrc)
+					clear(wf.PCM16)
+					if err != nil {
+						return dec, "", err
+					}
+					if tid != "" {
+						lastTurnID = tid
+					}
+				}
+			} else {
+				var fObs *domain.ObservationSnapshot
+				if !attachedObs && obsPtr != nil {
+					fObs = obsPtr
+				}
+				tid, err := eng.StreamAudioFrame(ctx, tutor.AudioFrame{
+					SessionID: pol.SessionID(),
+					Epoch:     epoch,
+					PCM16:     slices.Clone(framePCM),
+				}, fObs, obsSrc)
+				if err != nil {
+					return dec, "", err
+				}
+				lastTurnID = tid
+			}
+			if lastTurnID != "" {
+				c.hfMu.Lock()
+				c.hfStreamTurnID = lastTurnID
+				c.hfMu.Unlock()
+			}
+			return dec, lastTurnID, nil
 		}
 		c.hfMu.Lock()
 		if c.hfEpoch != epoch {
@@ -1338,16 +1453,40 @@ func (c *SessionCore) FeedHandsFreeFrame(ctx context.Context, epoch uint64, pcm1
 		return dec, "", nil
 
 	case media.VADUtteranceTooShort:
+		if duplexStream {
+			eng.AbortDuplexTurn(true)
+		}
 		c.resetHandsFreeBuffers(epoch)
 		return dec, "", nil
 
 	case media.VADMaxDurationHit:
+		if duplexStream {
+			eng.AbortDuplexTurn(true)
+		}
 		c.resetHandsFreeBuffers(epoch)
 		c.emitIssue(control.NewIssue(control.IssueTogglePTTTimeout))
 		return dec, "", ErrPTTBlockedSafety
 
 	case media.VADSpeechEnded:
 		c.lastActivityNano.Store(c.nowFn().UnixNano())
+		if duplexStream {
+			obsPtr, obsSrc := c.captureDuplexObservationIfDue(ctx, *pol, eng, sandbox, epoch)
+			turnID, err := eng.FlushAudioStream(ctx, obsPtr, obsSrc)
+			c.hfMu.Lock()
+			if turnID == "" {
+				turnID = c.hfStreamTurnID
+			}
+			c.hfStreamTurnID = ""
+			c.hfMu.Unlock()
+			if err != nil {
+				c.emitIssue(control.ClassifyError(err))
+				return dec, "", err
+			}
+			if led != nil && turnID != "" {
+				led.Record(pol.SessionID(), epoch, tutor.LedgerTurnSubmitted, "", "ok", 0, 1)
+			}
+			return dec, turnID, nil
+		}
 		c.hfMu.Lock()
 		frames := slices.Clone(c.hfFrames)
 		c.hfFrames = nil
@@ -1426,6 +1565,32 @@ func (c *SessionCore) FeedHandsFreeFrame(ctx context.Context, epoch uint64, pcm1
 	return dec, "", nil
 }
 
+func (c *SessionCore) captureDuplexObservationIfDue(ctx context.Context, pol config.SessionPolicy, eng *tutor.TutorEngine, sandbox string, epoch uint64) (*domain.ObservationSnapshot, tutor.ObservationSource) {
+	if sandbox != "" || !pol.ScreenSharingAllowed() || c.observer == nil {
+		return nil, tutor.SourcePhysicalCapture
+	}
+	now := c.nowFn()
+	c.hfMu.Lock()
+	due := c.hfLastObsAt.IsZero() || now.Sub(c.hfLastObsAt) >= time.Second
+	if due {
+		c.hfLastObsAt = now
+	}
+	c.hfMu.Unlock()
+	if !due {
+		return nil, tutor.SourcePhysicalCapture
+	}
+	obs, err := c.capturePhysicalForTurn(ctx, pol, eng)
+	if err != nil {
+		c.hfMu.Lock()
+		if c.hfEpoch == epoch {
+			c.hfLastObsAt = time.Time{}
+		}
+		c.hfMu.Unlock()
+		return nil, tutor.SourcePhysicalCapture
+	}
+	return &obs, tutor.SourcePhysicalCapture
+}
+
 func (c *SessionCore) resetHandsFreeBuffers(newEpoch uint64) {
 	c.hfMu.Lock()
 	for i := range c.hfFrames {
@@ -1433,6 +1598,8 @@ func (c *SessionCore) resetHandsFreeBuffers(newEpoch uint64) {
 	}
 	c.hfEpoch = newEpoch
 	c.hfFrames = nil
+	c.hfLastObsAt = time.Time{}
+	c.hfStreamTurnID = ""
 	c.hfMu.Unlock()
 	if c.bargeInGuard != nil {
 		c.bargeInGuard.Reset()

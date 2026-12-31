@@ -1134,6 +1134,24 @@ func (m *MicCapturer) StopAndCommit() (*MicFrame, error) {
 	return tail, nil
 }
 
+// UpdateActiveEpoch atomically advances the live microphone capturer's epoch after a
+// hands-free barge-in interrupt, resetting the partial framer and draining queued pre-interrupt
+// frames so historical audio is NEVER relabeled under newEpoch while fresh post-interrupt
+// audio continues flowing cleanly (Astra P1 #6).
+func (m *MicCapturer) UpdateActiveEpoch(newEpoch uint64) {
+	if m == nil || newEpoch == 0 {
+		return
+	}
+	m.framerMu.Lock()
+	if !m.closed.Load() && m.activeEpoch.Load() != 0 && newEpoch > m.activeEpoch.Load() {
+		m.framer.Reset()
+		m.resetSystemBuffer()
+		m.activeEpoch.Store(newEpoch)
+	}
+	m.framerMu.Unlock()
+	m.drainQueue()
+}
+
 // Abort immediately cancels capture WITHOUT committing a tail frame, invalidates any concurrent
 // Start() via startGen, clears active epoch, requests non-blocking hardware stop, resets partial
 // buffers, and drains queued frames. Safe to call from UI threads, StopCoordinator, or callbacks.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,8 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 
 	"github.com/web-casa/divemakeup/internal/config"
+	"github.com/web-casa/divemakeup/internal/control"
+	"github.com/web-casa/divemakeup/internal/domain"
 )
 
 func TestMiniCPMProviderBuilderProbeAndLocalConsentExemption(t *testing.T) {
@@ -95,5 +98,129 @@ func TestMiniCPMProviderBuilderProbeAndLocalConsentExemption(t *testing.T) {
 	defer cancel()
 	if _, err := core.TestProviderConnection(ctx, cfg, nil); err != nil {
 		t.Fatalf("TestProviderConnection on keyless local MiniCPM-o failed: %v", err)
+	}
+}
+
+func TestMiniCPMHandsFreeStreamsBeforeSpeechEnds(t *testing.T) {
+	unitCh := make(chan int, 8)
+	var unitCount int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.SetReadLimit(8 * 1024 * 1024)
+		defer conn.CloseNow()
+		ctx := r.Context()
+
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.queue_done"}`))
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch msg["type"] {
+			case "session.init":
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.created","session_id":"hf-duplex-1"}`))
+			case "input.append":
+				inp, _ := msg["input"].(map[string]any)
+				inID, _ := inp["input_id"].(string)
+				unitCount++
+				idx := unitCount
+				started, _ := json.Marshal(map[string]any{"type": "response.unit.started", "unit_index": idx, "input_id": inID})
+				_ = conn.Write(ctx, websocket.MessageText, started)
+				committed, _ := json.Marshal(map[string]any{"type": "response.unit.committed", "unit_index": idx})
+				_ = conn.Write(ctx, websocket.MessageText, committed)
+				unitCh <- idx
+			case "session.close":
+				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"session.closed"}`))
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/realtime"
+	cfg := config.DefaultConfig()
+	cfg.Provider.Active = config.ProviderMiniCPM
+	cfg.Provider.MiniCPMEndpoint = wsURL
+	cfg.Provider.MiniCPMModel = config.DefaultMiniCPMModel
+	cfg.Share.DefaultShareMode = 0 // ShareDisabled for pure audio streaming test
+	cfg.Audio.MicEnabled = true
+	cfg.Audio.HandsFreeEnabled = true
+
+	dir := t.TempDir()
+	cfgStore, err := config.NewStore(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := cfgStore.Save(cfg); err != nil {
+		t.Fatalf("Save config: %v", err)
+	}
+	onbStore, err := config.NewOnboardingStore(filepath.Join(dir, "onboarding.json"))
+	if err != nil {
+		t.Fatalf("NewOnboardingStore: %v", err)
+	}
+
+	core := NewSessionCore(SessionCoreOptions{
+		ConfigStore:     cfgStore,
+		OnboardingStore: onbStore,
+		Secrets:         config.NewMemorySecretStore(),
+		Permissions:     fakePermInspector{snap: control.PermissionSnapshot{ScreenRecording: "granted", Microphone: "granted"}},
+	})
+	defer core.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := core.StartLiveSession(ctx); err != nil {
+		t.Fatalf("StartLiveSession: %v", err)
+	}
+	ep := core.epochs.Current()
+
+	// Feed 65 loud 20ms frames (1.3s continuous speech, NO silence/VADSpeechEnded yet!).
+	// Full-duplex streaming MUST emit unit #1 mid-utterance without waiting for silence.
+	loud20ms := make([]byte, 640) // 320 samples @ 16kHz PCM16LE
+	for i := 0; i < 320; i++ {
+		s := int16(12000)
+		if i%2 == 1 {
+			s = -12000
+		}
+		loud20ms[i*2] = byte(s)
+		loud20ms[i*2+1] = byte(s >> 8)
+	}
+	for i := 0; i < 65; i++ {
+		dec, _, err := core.FeedHandsFreeFrame(ctx, ep, loud20ms)
+		if err != nil {
+			t.Fatalf("FeedHandsFreeFrame(%d): %v", i, err)
+		}
+		if dec.Suppressed {
+			t.Fatalf("unexpected suppression on frame %d", i)
+		}
+	}
+
+	select {
+	case idx := <-unitCh:
+		if idx != 1 {
+			t.Fatalf("expected streamed unit 1 mid-speech, got %d", idx)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected MiniCPM hands-free to stream 1.0s unit BEFORE speech ends")
+	}
+
+	// Verify privacy pause silences subsequent streaming cleanly (Astra P0 #2)
+	// and short noise does not wedge activeTurnID (Astra P1 #8).
+	core.SetPrivacyPaused(true)
+	if dec, _, _ := core.FeedHandsFreeFrame(ctx, ep, loud20ms); !dec.Suppressed {
+		t.Fatal("expected FeedHandsFreeFrame suppressed during privacy pause")
+	}
+	core.SetPrivacyPaused(false)
+	// After AbortDuplexTurn from privacy pause, a text turn MUST NOT fail with ErrTurnInProgress!
+	if _, err := core.SubmitTextTurn(ctx, "暂停恢复后的文字提问", domain.Point{}); err != nil {
+		t.Fatalf("SubmitTextTurn after privacy pause failed (stuck activeTurnID?): %v", err)
 	}
 }

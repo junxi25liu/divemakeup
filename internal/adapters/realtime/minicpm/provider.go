@@ -17,12 +17,14 @@ import (
 
 	"github.com/web-casa/divemakeup/internal/config"
 	"github.com/web-casa/divemakeup/internal/control"
+	"github.com/web-casa/divemakeup/internal/domain"
 	"github.com/web-casa/divemakeup/internal/engine/realtime"
 )
 
 var (
-	_ realtime.Provider         = (*Provider)(nil)
-	_ realtime.MuteHintProvider = (*Provider)(nil)
+	_ realtime.Provider             = (*Provider)(nil)
+	_ realtime.MuteHintProvider     = (*Provider)(nil)
+	_ realtime.DuplexStreamProvider = (*Provider)(nil)
 )
 
 // Options configures a single-use MiniCPM-o 5.5 semantic-v5 full-duplex WebSocket provider.
@@ -44,17 +46,28 @@ type Options struct {
 	testHTTPClient *http.Client
 }
 
+type obsMeta struct {
+	obsID         string
+	displayRev    uint64
+	targetRev     uint64
+	defaultTileID string
+	encodedWidth  float64
+	encodedHeight float64
+}
+
 type minicpmTurn struct {
 	seq           uint64
 	sessionID     string
 	turnID        string
 	epoch         uint64
+	isDuplex      bool
 	obsID         string
 	displayRev    uint64
 	targetRev     uint64
 	defaultTileID string
 	transcript    strings.Builder
 	audioStreamed bool
+	autoClockSent int
 	callsInTurn   int
 	seenCalls     map[string]struct{}
 	toolArgBufs   map[string]*strings.Builder
@@ -65,6 +78,7 @@ type minicpmTurn struct {
 
 type inFlightUnit struct {
 	inputID string
+	epoch   uint64
 	doneCh  chan struct{}
 	once    sync.Once
 }
@@ -73,8 +87,20 @@ func (u *inFlightUnit) resolve() {
 	u.once.Do(func() { close(u.doneCh) })
 }
 
-// Provider implements realtime.Provider and realtime.MuteHintProvider over MiniCPM-o 5.5's
-// full-duplex semantic-v5 WebSocket protocol (local gateway /v1/realtime, direct /backend, or wss://).
+type sendJob struct {
+	turn        *minicpmTurn
+	epoch       uint64
+	unit        framedUnit
+	obs         *obsMeta
+	resultCh    chan error // optional synchronous completion signal for SubmitTurn
+	autoClock   bool
+	isInterrupt bool
+}
+
+const sendQueueSize = 32
+
+// Provider implements realtime.Provider, realtime.MuteHintProvider, and realtime.DuplexStreamProvider
+// over MiniCPM-o 5.5's full-duplex semantic-v5 WebSocket protocol.
 type Provider struct {
 	opts   Options
 	events chan realtime.Event
@@ -88,6 +114,7 @@ type Provider struct {
 	connected        bool
 	muted            bool
 	directBackend    bool
+	audioOnly        bool
 	policy           config.SessionPolicy
 	budget           *control.SessionBudget
 	conn             *websocket.Conn
@@ -95,8 +122,6 @@ type Provider struct {
 	connCancel       context.CancelFunc
 	writeMu          sync.Mutex
 	framer           *UnitFramer
-	queueDoneCh      chan struct{}
-	queueDoneOnce    sync.Once
 	sessionCreatedCh chan struct{}
 	sessionCreated   sync.Once
 	sessionClosedCh  chan struct{}
@@ -106,6 +131,7 @@ type Provider struct {
 	nextTurnSeq      uint64
 	activeTurn       *minicpmTurn
 	inFlight         *inFlightUnit
+	sendQueue        chan sendJob
 	unitIdxToInputID map[int]string
 	eventSeq         atomic.Uint64
 	wg               sync.WaitGroup
@@ -136,9 +162,9 @@ func NewProvider(opts Options) (*Provider, error) {
 		budget:           opts.Budget,
 		events:           make(chan realtime.Event, eventChannelSize),
 		framer:           NewUnitFramer(),
-		queueDoneCh:      make(chan struct{}),
 		sessionCreatedCh: make(chan struct{}),
 		sessionClosedCh:  make(chan struct{}),
+		sendQueue:        make(chan sendJob, sendQueueSize),
 		unitIdxToInputID: make(map[int]string),
 	}, nil
 }
@@ -156,6 +182,7 @@ func (p *Provider) Capabilities() realtime.ProviderCapabilities {
 		SupportsOnDemandTurnImage:     true,
 		SupportsContinuousVideo:       true,
 		SupportsAudioInput:            true,
+		SupportsContinuousAudioStream: true,
 		SupportsAudioOutput:           !p.opts.TextOnly,
 		SupportsStructuredAnnotations: true,
 		SupportsSessionResumption:     false,
@@ -188,24 +215,22 @@ func newHardenedHTTPClient() *http.Client {
 	}
 }
 
-func buildOptionalAuthHeaders(rawKey []byte, keyOptional bool) (http.Header, error) {
+func buildRemoteAuthHeaders(rawKey []byte) (http.Header, error) {
 	trimmed := bytes.TrimSpace(rawKey)
 	if len(trimmed) == 0 {
-		if keyOptional {
-			return nil, nil
-		}
 		return nil, ErrInvalidCredentials
 	}
 	if bytes.ContainsAny(trimmed, "\r\n") {
 		return nil, ErrInvalidCredentials
 	}
-	h := make(http.Header, 1)
+	h := make(http.Header, 2)
 	h.Set("Authorization", "Bearer "+string(trimmed))
 	return h, nil
 }
 
-// Connect dials the verified MiniCPM-o 5.5 semantic-v5 WebSocket endpoint, waits for
-// session.queue_done (on gateway URLs), sends session.init, and waits for session.created.
+// Connect dials the verified MiniCPM-o 5.5 semantic-v5 WebSocket endpoint, sends session.init
+// immediately (per official semantic-v5 handshake), and waits for session.created.
+// Strict loopback/LAN credential isolation: NEVER reads or sends stored cloud API keys to local/LAN endpoints.
 func (p *Provider) Connect(ctx context.Context, policy config.SessionPolicy) error {
 	p.mu.Lock()
 	if p.closed {
@@ -235,23 +260,35 @@ func (p *Provider) Connect(ctx context.Context, policy config.SessionPolicy) err
 		}
 		dialURL = clean
 	}
+	model := strings.TrimSpace(policy.Model())
+	if model == "" {
+		model = DefaultModel
+	}
+	dialURL = buildDialURLWithModel(dialURL, model)
 
-	keyOptional := config.IsKeylessMiniCPMEndpoint(dialURL, policy.AllowLANPlaintextHTTP())
-	var rawKey []byte
-	if p.opts.Secrets != nil {
-		if k, err := p.opts.Secrets.Get(config.SecretKeyMiniCPMAPIKey); err == nil {
-			rawKey = k
-		} else if !keyOptional && !config.IsSecretMissing(err) {
+	// Strict loopback/LAN credential isolation (Astra P0 #1):
+	// Local/LAN endpoints NEVER read or transmit SecretKeyMiniCPMAPIKey.
+	keylessLocal := config.IsKeylessMiniCPMEndpoint(dialURL, policy.AllowLANPlaintextHTTP())
+	hdr := make(http.Header, 2)
+	if !keylessLocal {
+		if p.opts.Secrets == nil {
+			p.closeEvents()
+			return ErrInvalidCredentials
+		}
+		rawKey, err := p.opts.Secrets.Get(config.SecretKeyMiniCPMAPIKey)
+		if err != nil {
 			p.closeEvents()
 			return fmt.Errorf("%w: %v", ErrInvalidCredentials, err)
 		}
+		authHdr, hErr := buildRemoteAuthHeaders(rawKey)
+		config.ZeroBytes(rawKey)
+		if hErr != nil {
+			p.closeEvents()
+			return hErr
+		}
+		hdr = authHdr
 	}
-	hdr, hErr := buildOptionalAuthHeaders(rawKey, keyOptional)
-	config.ZeroBytes(rawKey)
-	if hErr != nil {
-		p.closeEvents()
-		return hErr
-	}
+	hdr.Set("X-MiniCPM-Model", model)
 
 	httpClient := p.opts.testHTTPClient
 	if httpClient == nil {
@@ -285,6 +322,8 @@ func (p *Provider) Connect(ctx context.Context, policy config.SessionPolicy) err
 
 	connCtx, connCancel := context.WithCancel(context.Background())
 	direct := isDirectBackendURL(dialURL)
+	audioOnly := isAudioOnlyURL(dialURL) || !policy.ScreenSharingAllowed()
+	p.framer.SetAudioOnly(audioOnly)
 
 	p.mu.Lock()
 	if p.closed {
@@ -299,34 +338,26 @@ func (p *Provider) Connect(ctx context.Context, policy config.SessionPolicy) err
 	p.connCtx = connCtx
 	p.connCancel = connCancel
 	p.directBackend = direct
-	p.wg.Add(1)
+	p.audioOnly = audioOnly
+	p.wg.Add(2)
 	p.mu.Unlock()
 
 	go p.readLoop(connCtx, conn)
+	go p.sendWorkerLoop(connCtx)
 
 	hsCtx, hsCancel := context.WithTimeout(ctx, p.opts.HandshakeTimeout)
 	defer hsCancel()
 
-	// Gateway (/v1/realtime) emits session.queue_done before accepting session.init;
-	// direct llama-omni-server (/backend) accepts session.init immediately.
-	if !direct {
-		select {
-		case <-p.queueDoneCh:
-			p.mu.Lock()
-			hsErr := p.handshakeErr
-			p.mu.Unlock()
-			if hsErr != nil {
-				_ = p.Close()
-				return hsErr
-			}
-		case <-hsCtx.Done():
-			_ = p.Close()
-			return fmt.Errorf("minicpm: wait session.queue_done: %w", hsCtx.Err())
-		}
+	// Official semantic-v5 handshake sends session.init immediately on open and waits for session.created
+	// (optional legacy session.queued / session.queue_done frames are safely ignored in readLoop).
+	inputMode := "omni"
+	if audioOnly {
+		inputMode = "audio"
 	}
-
 	initPayload, err := buildSessionInitPayload(
+		model,
 		effectiveInstructions(p.opts.Instructions, p.opts.LanguageDirective),
+		inputMode,
 		!p.opts.TextOnly,
 	)
 	if err != nil {
@@ -364,23 +395,404 @@ func (p *Provider) Connect(ctx context.Context, policy config.SessionPolicy) err
 	return nil
 }
 
-// SendMuteHint records microphone mute state cleanly during soft-sleep pauses.
+// SendMuteHint records microphone mute state; muting immediately wipes buffered PCM & cached JPEG
+// and pauses any outbound streaming units (fail-closed privacy/sleep boundary).
 func (p *Provider) SendMuteHint(_ context.Context, muted bool) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return ErrProviderClosed
 	}
 	if !p.connected {
+		p.mu.Unlock()
 		return ErrNotConnected
 	}
 	p.muted = muted
+	p.mu.Unlock()
+	if muted {
+		p.framer.ClearAll()
+		p.drainSendQueueLockedOrSafe(0, true)
+	}
+	return nil
+}
+
+// RevokeEpochSync synchronously revokes all turns, queued audio/vision units, in-flight ACKs,
+// and cached screenshots at or below revokedEpoch without blocking (implements TutorEngine's syncEpochRevoker).
+func (p *Provider) RevokeEpochSync(revokedEpoch, newEpoch uint64) {
+	p.mu.Lock()
+	if revokedEpoch > p.maxRevokedEpoch {
+		p.maxRevokedEpoch = revokedEpoch
+	}
+	if newEpoch > 0 && newEpoch-1 > p.maxRevokedEpoch {
+		p.maxRevokedEpoch = newEpoch - 1
+	}
+	watermark := p.maxRevokedEpoch
+	if p.activeTurn != nil && p.activeTurn.epoch <= watermark {
+		p.activeTurn.revoked = true
+		p.activeTurn = nil
+	}
+	if p.inFlight != nil && p.inFlight.epoch <= watermark {
+		p.inFlight.resolve()
+		p.inFlight = nil
+	}
+	p.mu.Unlock()
+
+	p.framer.ClearAll()
+	p.drainSendQueueLockedOrSafe(watermark, false)
+}
+
+// ClearPendingAudio discards any unsent sub-second PCM buffered in UnitFramer (e.g. short noise abort).
+func (p *Provider) ClearPendingAudio() {
+	p.framer.ClearPendingAudio()
+}
+
+func (p *Provider) drainSendQueueLockedOrSafe(maxRevokedEpoch uint64, dropAll bool) {
+	// Keep only jobs strictly newer than maxRevokedEpoch (when !dropAll) so concurrent newEpoch frames survive!
+	var keep []sendJob
+	for {
+		select {
+		case job := <-p.sendQueue:
+			if dropAll || job.epoch <= maxRevokedEpoch || (job.turn != nil && job.turn.revoked) {
+				if job.resultCh != nil {
+					select {
+					case job.resultCh <- ErrEpochRevoked:
+					default:
+					}
+				}
+				continue
+			}
+			keep = append(keep, job)
+		default:
+			for _, k := range keep {
+				select {
+				case p.sendQueue <- k:
+				default:
+					if k.resultCh != nil {
+						select {
+						case k.resultCh <- ErrEpochRevoked:
+						default:
+						}
+					}
+				}
+			}
+			return
+		}
+	}
+}
+
+func snapshotObsMeta(obs *domain.ObservationSnapshot) *obsMeta {
+	if obs == nil {
+		return nil
+	}
+	m := &obsMeta{
+		obsID:         obs.ObservationID,
+		displayRev:    obs.DisplayRevision,
+		targetRev:     obs.TargetRevision,
+		encodedWidth:  obs.Layout.EncodedSize.Width,
+		encodedHeight: obs.Layout.EncodedSize.Height,
+	}
+	if len(obs.Layout.Tiles) > 0 {
+		m.defaultTileID = obs.Layout.Tiles[0].DisplayID
+	}
+	return m
+}
+
+func (p *Provider) ensureDuplexTurnLocked(epoch uint64, turnID string) (*minicpmTurn, error) {
+	t := p.activeTurn
+	if t != nil && !t.revoked && !t.completed {
+		if !t.isDuplex {
+			return nil, errors.New("minicpm: non-duplex turn currently in progress")
+		}
+		if t.epoch == epoch && (turnID == "" || t.turnID == turnID) {
+			return t, nil
+		}
+		t.revoked = true
+	}
+	p.nextTurnSeq++
+	if turnID == "" {
+		turnID = fmt.Sprintf("duplex-%d", p.nextTurnSeq)
+	}
+	t = &minicpmTurn{
+		seq:         p.nextTurnSeq,
+		sessionID:   p.policy.SessionID(),
+		turnID:      turnID,
+		epoch:       epoch,
+		isDuplex:    true,
+		seenCalls:   make(map[string]struct{}),
+		toolArgBufs: make(map[string]*strings.Builder),
+		toolNames:   make(map[string]string),
+	}
+	p.activeTurn = t
+	return t, nil
+}
+
+func (p *Provider) enqueueSendJob(job sendJob, dropOldestOnFull bool) bool {
+	select {
+	case p.sendQueue <- job:
+		return true
+	default:
+		if !dropOldestOnFull {
+			return false
+		}
+		select {
+		case old := <-p.sendQueue:
+			if old.resultCh != nil {
+				select {
+				case old.resultCh <- ErrEpochRevoked:
+				default:
+				}
+			}
+		default:
+		}
+		select {
+		case p.sendQueue <- job:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+func (p *Provider) sendWorkerLoop(ctx context.Context) {
+	defer p.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-p.sendQueue:
+			err := p.executeSendJob(ctx, job)
+			if job.resultCh != nil {
+				select {
+				case job.resultCh <- err:
+				default:
+				}
+			} else if err != nil && !errors.Is(err, ErrEpochRevoked) && !errors.Is(err, ErrProviderClosed) && !errors.Is(err, context.Canceled) {
+				// Surface async streaming unit write/ACK failure so TutorEngine clears activeTurnID cleanly.
+				p.mu.Lock()
+				sid := p.policy.SessionID()
+				turnID := ""
+				if job.turn != nil {
+					turnID = job.turn.turnID
+				}
+				p.mu.Unlock()
+				p.emit(realtime.Event{
+					Kind:       realtime.EventError,
+					SessionID:  sid,
+					Epoch:      job.epoch,
+					TurnID:     turnID,
+					ObservedAt: time.Now(),
+					ReasonCode: "unit_send_failed",
+					Err:        err,
+				})
+			}
+		}
+	}
+}
+
+func (p *Provider) executeSendJob(ctx context.Context, job sendJob) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return ErrProviderClosed
+	}
+	if !p.connected {
+		p.mu.Unlock()
+		return ErrNotConnected
+	}
+	if !job.isInterrupt {
+		if p.muted {
+			p.mu.Unlock()
+			return nil
+		}
+		if job.epoch <= p.maxRevokedEpoch || (job.turn != nil && (job.turn.revoked || job.turn.completed)) {
+			p.mu.Unlock()
+			return ErrEpochRevoked
+		}
+	}
+	direct := p.directBackend
+	// Bind observation provenance to the live turn strictly when this unit is actually transmitted!
+	if job.obs != nil && job.turn != nil && !job.turn.revoked {
+		job.turn.obsID = job.obs.obsID
+		job.turn.displayRev = job.obs.displayRev
+		job.turn.targetRev = job.obs.targetRev
+		job.turn.defaultTileID = job.obs.defaultTileID
+	}
+	slot := &inFlightUnit{
+		inputID: job.unit.InputID,
+		epoch:   job.epoch,
+		doneCh:  make(chan struct{}),
+	}
+	if !job.isInterrupt {
+		p.inFlight = slot
+	}
+	p.mu.Unlock()
+
+	if job.obs != nil && job.obs.obsID != "" && !job.isInterrupt {
+		meta := fmt.Sprintf("[Screen observation_id=%s", job.obs.obsID)
+		if job.obs.encodedWidth > 0 && job.obs.encodedHeight > 0 {
+			meta += fmt.Sprintf(" size=%.0fx%.0f", job.obs.encodedWidth, job.obs.encodedHeight)
+		}
+		if job.obs.defaultTileID != "" {
+			meta += fmt.Sprintf(" tile_id=%s", job.obs.defaultTileID)
+		}
+		meta += "]"
+		if wire, err := buildStandaloneEventPayload(direct, p.nextEventID("obs"), meta); err == nil {
+			_ = p.writeFrame(ctx, wire)
+		}
+	}
+
+	payload, err := buildInputAppendPayload(job.unit)
+	if err != nil {
+		if !job.isInterrupt {
+			p.clearInFlight(slot)
+		}
+		return err
+	}
+	if err := p.writeFrame(ctx, payload); err != nil {
+		if !job.isInterrupt {
+			p.clearInFlight(slot)
+		}
+		return err
+	}
+	if job.isInterrupt {
+		return nil
+	}
+
+	ackCtx, cancel := context.WithTimeout(ctx, p.opts.UnitAckTimeout)
+	defer cancel()
+	select {
+	case <-slot.doneCh:
+		p.mu.Lock()
+		closed := p.closed
+		revoked := job.epoch <= p.maxRevokedEpoch || (job.turn != nil && job.turn.revoked)
+		p.mu.Unlock()
+		if closed {
+			return ErrProviderClosed
+		}
+		if revoked {
+			return ErrEpochRevoked
+		}
+		return nil
+	case <-ackCtx.Done():
+		p.clearInFlight(slot)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: %s", ErrUnitAckTimeout, job.unit.InputID)
+	}
+}
+
+func (p *Provider) clearInFlight(slot *inFlightUnit) {
+	p.mu.Lock()
+	if p.inFlight == slot {
+		p.inFlight = nil
+	}
+	p.mu.Unlock()
+	slot.resolve()
+}
+
+// StreamDuplexAudio pushes a live microphone PCM16LE chunk (16 kHz mono) and optional fresh
+// privacy-filtered screen observation directly into the 1-second UnitFramer without waiting for
+// end-of-utterance, enabling true full-duplex listen-while-seeing-and-answering.
+func (p *Provider) StreamDuplexAudio(_ context.Context, epoch uint64, turnID string, pcm16 []byte, obs *domain.ObservationSnapshot) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return ErrProviderClosed
+	}
+	if !p.connected {
+		p.mu.Unlock()
+		return ErrNotConnected
+	}
+	if p.muted {
+		p.mu.Unlock()
+		return nil
+	}
+	if epoch == 0 || epoch <= p.maxRevokedEpoch {
+		p.mu.Unlock()
+		return ErrEpochRevoked
+	}
+	t, err := p.ensureDuplexTurnLocked(epoch, turnID)
+	if err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	audioOnly := p.audioOnly
+	p.mu.Unlock()
+
+	var frameJPEG []byte
+	var meta *obsMeta
+	if !audioOnly && obs != nil && len(obs.EncodedJPEG) > 0 {
+		frameJPEG = obs.EncodedJPEG
+		p.framer.SetLatestJPEG(frameJPEG)
+		meta = snapshotObsMeta(obs)
+	}
+
+	units := p.framer.PushPCM16(pcm16, frameJPEG)
+	for i, u := range units {
+		var jobObs *obsMeta
+		if i == 0 {
+			jobObs = meta
+		}
+		p.enqueueSendJob(sendJob{
+			turn:  t,
+			epoch: epoch,
+			unit:  u,
+			obs:   jobObs,
+		}, true)
+	}
+	return nil
+}
+
+// FlushDuplexAudio zero-pads and ships any trailing sub-second audio buffered in UnitFramer
+// (e.g. when the user pauses speaking) without re-sending already-streamed 1s units.
+func (p *Provider) FlushDuplexAudio(_ context.Context, epoch uint64, turnID string, obs *domain.ObservationSnapshot) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return ErrProviderClosed
+	}
+	if !p.connected {
+		p.mu.Unlock()
+		return ErrNotConnected
+	}
+	if p.muted {
+		p.mu.Unlock()
+		return nil
+	}
+	if epoch == 0 || epoch <= p.maxRevokedEpoch {
+		p.mu.Unlock()
+		return ErrEpochRevoked
+	}
+	t, err := p.ensureDuplexTurnLocked(epoch, turnID)
+	if err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	audioOnly := p.audioOnly
+	p.mu.Unlock()
+
+	var frameJPEG []byte
+	var meta *obsMeta
+	if !audioOnly && obs != nil && len(obs.EncodedJPEG) > 0 {
+		frameJPEG = obs.EncodedJPEG
+		p.framer.SetLatestJPEG(frameJPEG)
+		meta = snapshotObsMeta(obs)
+	}
+	if tail := p.framer.Flush(frameJPEG, false); tail != nil {
+		p.enqueueSendJob(sendJob{
+			turn:  t,
+			epoch: epoch,
+			unit:  *tail,
+			obs:   meta,
+		}, true)
+	}
 	return nil
 }
 
 // SubmitTurn transmits screen observation context, typed text (via input.standalone_event),
-// and/or 16 kHz PCM16 audio framed into exact 1.0-second float32 LE omni input.append units
-// dispatched through MiniCPM-o 5.5's one-in-flight ACK queue.
+// and/or 16 kHz PCM16 audio framed into exact 1.0-second float32 LE input.append units
+// serialized cleanly through the single outbound worker queue.
 func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error {
 	p.mu.Lock()
 	if p.closed {
@@ -401,42 +813,43 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 		sessionID:   p.policy.SessionID(),
 		turnID:      in.TurnID,
 		epoch:       in.Epoch,
+		isDuplex:    false,
 		seenCalls:   make(map[string]struct{}),
 		toolArgBufs: make(map[string]*strings.Builder),
 		toolNames:   make(map[string]string),
 	}
-	var frameJPEG []byte
-	if in.Observation != nil {
-		t.obsID = in.Observation.ObservationID
-		t.displayRev = in.Observation.DisplayRevision
-		t.targetRev = in.Observation.TargetRevision
-		if len(in.Observation.Layout.Tiles) > 0 {
-			t.defaultTileID = in.Observation.Layout.Tiles[0].DisplayID
-		}
-		frameJPEG = in.Observation.EncodedJPEG
+	meta := snapshotObsMeta(in.Observation)
+	if meta != nil {
+		t.obsID = meta.obsID
+		t.displayRev = meta.displayRev
+		t.targetRev = meta.targetRev
+		t.defaultTileID = meta.defaultTileID
 	}
 	if p.activeTurn != nil {
 		p.activeTurn.revoked = true
 	}
 	p.activeTurn = t
 	direct := p.directBackend
+	audioOnly := p.audioOnly
 	p.mu.Unlock()
 
-	if len(frameJPEG) > 0 {
+	var frameJPEG []byte
+	if !audioOnly && in.Observation != nil && len(in.Observation.EncodedJPEG) > 0 {
+		frameJPEG = in.Observation.EncodedJPEG
 		p.framer.SetLatestJPEG(frameJPEG)
 	}
 
 	// 1. Optional observation metadata & typed text via standalone_event.
 	trimmedText := strings.TrimSpace(in.Text)
-	if trimmedText != "" || t.obsID != "" {
+	if trimmedText != "" || (meta != nil && meta.obsID != "") {
 		msg := trimmedText
-		if t.obsID != "" {
-			prefix := fmt.Sprintf("[Screen observation_id=%s", t.obsID)
-			if in.Observation != nil && in.Observation.Layout.EncodedSize.Width > 0 && in.Observation.Layout.EncodedSize.Height > 0 {
-				prefix += fmt.Sprintf(" size=%.0fx%.0f", in.Observation.Layout.EncodedSize.Width, in.Observation.Layout.EncodedSize.Height)
+		if meta != nil && meta.obsID != "" {
+			prefix := fmt.Sprintf("[Screen observation_id=%s", meta.obsID)
+			if meta.encodedWidth > 0 && meta.encodedHeight > 0 {
+				prefix += fmt.Sprintf(" size=%.0fx%.0f", meta.encodedWidth, meta.encodedHeight)
 			}
-			if t.defaultTileID != "" {
-				prefix += fmt.Sprintf(" tile_id=%s", t.defaultTileID)
+			if meta.defaultTileID != "" {
+				prefix += fmt.Sprintf(" tile_id=%s", meta.defaultTileID)
 			}
 			prefix += "]"
 			if msg != "" {
@@ -456,7 +869,7 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 		}
 	}
 
-	// 2. Frame 16 kHz PCM16 audio into exact 1.0s float32 LE units with omni video slot.
+	// 2. Frame 16 kHz PCM16 audio into exact 1.0s float32 LE units.
 	var units []framedUnit
 	hasAudio := false
 	for _, chunk := range in.AudioPCM16 {
@@ -471,123 +884,54 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 			units = append(units, *tail)
 		}
 	} else {
-		// Text-only turn: clock the full-duplex model with a 1.0s silence + current screen frame unit.
 		if clockUnit := p.framer.Flush(frameJPEG, true); clockUnit != nil {
 			units = append(units, *clockUnit)
 		}
 	}
 
-	// 3. Ship units sequentially respecting semantic-v5 one-in-flight ACK queue.
+	// 3. Dispatch units synchronously through the single serialized send worker (zero ACK crosstalk!).
 	for _, u := range units {
-		if err := p.sendUnitAndWaitAck(ctx, t, u); err != nil {
-			return err
+		resCh := make(chan error, 1)
+		if !p.enqueueSendJob(sendJob{
+			turn:     t,
+			epoch:    in.Epoch,
+			unit:     u,
+			resultCh: resCh,
+		}, false) {
+			return ErrUnitAckTimeout
+		}
+		select {
+		case err := <-resCh:
+			if err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 	return nil
 }
 
-func (p *Provider) sendUnitAndWaitAck(ctx context.Context, t *minicpmTurn, u framedUnit) error {
+// CancelTurn synchronously revokes prevEpoch (preserving any frames already queued for newEpoch),
+// wipes buffered PCM & cached screenshots, and sends a privacy-safe force_listen: true interrupt
+// unit (NEVER carrying cached desktop pixels) when connected and unmuted.
+func (p *Provider) CancelTurn(_ context.Context, prevEpoch, newEpoch uint64) error {
+	p.RevokeEpochSync(prevEpoch, newEpoch)
+
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return ErrProviderClosed
-	}
-	if t != nil && (t.revoked || t.epoch <= p.maxRevokedEpoch) {
-		p.mu.Unlock()
-		return ErrEpochRevoked
-	}
-	// Resolve any stale in-flight slot if somehow left behind.
-	if p.inFlight != nil {
-		p.inFlight.resolve()
-	}
-	slot := &inFlightUnit{
-		inputID: u.InputID,
-		doneCh:  make(chan struct{}),
-	}
-	p.inFlight = slot
+	connected := p.connected && !p.closed && !p.muted
 	p.mu.Unlock()
-
-	payload, err := buildInputAppendPayload(u)
-	if err != nil {
-		p.clearInFlight(slot)
-		return err
-	}
-	if err := p.writeFrame(ctx, payload); err != nil {
-		p.clearInFlight(slot)
-		return err
-	}
-
-	ackCtx, cancel := context.WithTimeout(ctx, p.opts.UnitAckTimeout)
-	defer cancel()
-	select {
-	case <-slot.doneCh:
-		p.mu.Lock()
-		revoked := t != nil && (t.revoked || t.epoch <= p.maxRevokedEpoch)
-		closed := p.closed
-		p.mu.Unlock()
-		if closed {
-			return ErrProviderClosed
-		}
-		if revoked {
-			return ErrEpochRevoked
-		}
-		return nil
-	case <-ackCtx.Done():
-		p.clearInFlight(slot)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("%w: %s", ErrUnitAckTimeout, u.InputID)
-	}
-}
-
-func (p *Provider) clearInFlight(slot *inFlightUnit) {
-	p.mu.Lock()
-	if p.inFlight == slot {
-		p.inFlight = nil
-	}
-	p.mu.Unlock()
-	slot.resolve()
-}
-
-// CancelTurn synchronously revokes prevEpoch, unblocks any in-flight unit wait,
-// latches force_listen: true, and dispatches an immediate interrupt unit to halt model speech.
-func (p *Provider) CancelTurn(ctx context.Context, prevEpoch, newEpoch uint64) error {
-	p.mu.Lock()
-	if prevEpoch > p.maxRevokedEpoch {
-		p.maxRevokedEpoch = prevEpoch
-	}
-	if newEpoch > 0 && newEpoch-1 > p.maxRevokedEpoch {
-		p.maxRevokedEpoch = newEpoch - 1
-	}
-	if p.activeTurn != nil && p.activeTurn.epoch <= p.maxRevokedEpoch {
-		p.activeTurn.revoked = true
-		p.activeTurn = nil
-	}
-	if p.inFlight != nil {
-		p.inFlight.resolve()
-		p.inFlight = nil
-	}
-	connected := p.connected && !p.closed
-	p.mu.Unlock()
-
-	p.framer.ClearPendingAudio()
-	p.framer.SetForceListen()
-
 	if !connected {
 		return nil
 	}
-	// Send an immediate 1s silence + latest frame unit carrying force_listen: true
-	// so MiniCPM-o 5.5 halts spoken output right away (barge-in).
-	interruptUnit := p.framer.Flush(nil, true)
-	if interruptUnit == nil {
-		return nil
-	}
-	payload, err := buildInputAppendPayload(*interruptUnit)
-	if err != nil {
-		return err
-	}
-	return p.writeFrame(ctx, payload)
+
+	interruptUnit := p.framer.EmitPrivacySafeInterruptUnit()
+	p.enqueueSendJob(sendJob{
+		epoch:       newEpoch,
+		unit:        interruptUnit,
+		isInterrupt: true,
+	}, true)
+	return nil
 }
 
 // Close gracefully sends session.close, waits briefly for session.closed,
@@ -613,6 +957,9 @@ func (p *Provider) Close() error {
 	connCancel := p.connCancel
 	closedCh := p.sessionClosedCh
 	p.mu.Unlock()
+
+	p.framer.ClearAll()
+	p.drainSendQueueLockedOrSafe(0, true)
 
 	if wasConnected && conn != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), defaultCloseWait)
@@ -652,10 +999,6 @@ func (p *Provider) writeFrame(ctx context.Context, payload []byte) error {
 	return err
 }
 
-func (p *Provider) signalQueueDone() {
-	p.queueDoneOnce.Do(func() { close(p.queueDoneCh) })
-}
-
 func (p *Provider) signalSessionCreated() {
 	p.sessionCreated.Do(func() { close(p.sessionCreatedCh) })
 }
@@ -673,7 +1016,6 @@ func (p *Provider) readLoop(ctx context.Context, conn *websocket.Conn) {
 			p.inFlight = nil
 		}
 		p.mu.Unlock()
-		p.signalQueueDone()
 		p.signalSessionCreated()
 		p.signalSessionClosed()
 		p.closeEvents()
@@ -716,16 +1058,11 @@ func (p *Provider) handleServerFrame(ctx context.Context, data []byte) {
 	}
 
 	switch f.Type {
-	case "session.queued", "session.queue_update":
-		// Gateway queueing telemetry; keep waiting for session.queue_done.
-		return
-
-	case "session.queue_done":
-		p.signalQueueDone()
+	case "session.queued", "session.queue_update", "session.queue_done":
+		// Optional legacy gateway queueing frames; session.init is already sent immediately on open.
 		return
 
 	case "session.created":
-		p.signalQueueDone()
 		p.signalSessionCreated()
 		return
 
@@ -742,20 +1079,7 @@ func (p *Provider) handleServerFrame(ctx context.Context, data []byte) {
 		return
 
 	case "response.unit.committed":
-		p.mu.Lock()
-		inID := strings.TrimSpace(f.InputID)
-		if inID == "" && f.UnitIndex != nil {
-			inID = p.unitIdxToInputID[*f.UnitIndex]
-			delete(p.unitIdxToInputID, *f.UnitIndex)
-		}
-		if p.inFlight != nil && (inID == "" || p.inFlight.inputID == inID) {
-			slot := p.inFlight
-			p.inFlight = nil
-			p.mu.Unlock()
-			slot.resolve()
-			return
-		}
-		p.mu.Unlock()
+		p.handleUnitCommitted(f)
 		return
 
 	case "response.spoken.delta":
@@ -783,12 +1107,52 @@ func (p *Provider) handleServerFrame(ctx context.Context, data []byte) {
 		return
 
 	case "response.think.begin", "response.think.delta", "response.think.end", "response.non_spoken.end":
-		// Internal reasoning / non-spoken lifecycle frames are never surfaced as spoken transcript.
 		return
 
 	case "error":
 		p.handleServerError(f)
 		return
+	}
+}
+
+func (p *Provider) handleUnitCommitted(f serverFrame) {
+	p.mu.Lock()
+	inID := strings.TrimSpace(f.InputID)
+	if inID == "" && f.UnitIndex != nil {
+		inID = p.unitIdxToInputID[*f.UnitIndex]
+		delete(p.unitIdxToInputID, *f.UnitIndex)
+	}
+	var resolvedSlot *inFlightUnit
+	if p.inFlight != nil && (inID == "" || p.inFlight.inputID == inID) {
+		resolvedSlot = p.inFlight
+		p.inFlight = nil
+	}
+
+	// Cross-unit clocking (Astra P1 #5): if a live turn is still generating (not yet turn_eos),
+	// no newer audio unit is queued, and the session is unmuted/active, schedule a bounded 1s
+	// zero-silence continuation unit so multi-unit responses never stall after slot_eos/listen.
+	var clockTurn *minicpmTurn
+	var clockEpoch uint64
+	if resolvedSlot != nil && !p.closed && p.connected && !p.muted && len(p.sendQueue) == 0 {
+		if t, ok := p.activeLiveTurnLocked(); ok && t.autoClockSent < maxAutoClockUnitsPerTurn {
+			t.autoClockSent++
+			clockTurn = t
+			clockEpoch = t.epoch
+		}
+	}
+	p.mu.Unlock()
+
+	if resolvedSlot != nil {
+		resolvedSlot.resolve()
+	}
+	if clockTurn != nil {
+		u := p.framer.EmitSilenceClockUnit()
+		p.enqueueSendJob(sendJob{
+			turn:      clockTurn,
+			epoch:     clockEpoch,
+			unit:      u,
+			autoClock: true,
+		}, false)
 	}
 }
 
@@ -1091,7 +1455,6 @@ func (p *Provider) handleToolCallDone(ctx context.Context, f serverFrame) {
 				content = string(payload)
 			}
 		case <-timer.C:
-			// Fallback if caller did not wire ApplyResultCh (e.g. lightweight probe/test).
 			content = fmt.Sprintf(`{"ok":true,"applied":%d}`, len(cmds))
 		case <-ctx.Done():
 			return
@@ -1135,7 +1498,6 @@ func (p *Provider) handleServerError(f serverFrame) {
 			p.handshakeErr = errVal
 		}
 		p.mu.Unlock()
-		p.signalQueueDone()
 		p.signalSessionCreated()
 		return
 	}

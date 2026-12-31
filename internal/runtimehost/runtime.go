@@ -920,7 +920,21 @@ func prepareClassicTask(logger *slog.Logger, req TaskRequest) (preparedClassicTa
 			plannerMaxImages = persistedCfg.Planner.EffectiveMaxImagesPerTask()
 			plannerMaxImageBytes = persistedCfg.Planner.EffectiveMaxImageBytesPerTask()
 		}
-		buildHTTPPlanner := func(target resolvedClassicPlanner, sendImg bool) (classic.Planner, func(), error) {
+		buildPlanner := func(target resolvedClassicPlanner, sendImg bool) (classic.Planner, func(), error) {
+			if target.Source == "minicpm_native" {
+				mp, mErr := classic.NewMiniCPMPlanner(classic.MiniCPMPlannerConfig{
+					Endpoint:              target.Endpoint,
+					AllowLANPlaintextHTTP: persistedCfg.Privacy.AllowLANPlaintextHTTP,
+					Model:                 target.Model,
+					APIKeyBytes:           target.APIKey,
+					SendImage:             sendImg,
+					UserInstructions:      userInstructions,
+				})
+				if mErr != nil {
+					return nil, nil, mErr
+				}
+				return mp, mp.Close, nil
+			}
 			switch target.Protocol {
 			case config.CustomProtocolAnthropic:
 				ap, pErr := classic.NewAnthropicCompatPlanner(classic.AnthropicCompatConfig{
@@ -973,7 +987,7 @@ func prepareClassicTask(logger *slog.Logger, req TaskRequest) (preparedClassicTa
 			}
 		}
 
-		primaryPlanner, closePrimary, pErr := buildHTTPPlanner(resolved, plannerSendImage)
+		primaryPlanner, closePrimary, pErr := buildPlanner(resolved, plannerSendImage)
 		if pErr != nil {
 			runCleanups()
 			return preparedClassicTask{}, fmt.Errorf("init classic planner failed (%s): %w", resolved.Protocol, pErr)
@@ -988,7 +1002,7 @@ func prepareClassicTask(logger *slog.Logger, req TaskRequest) (preparedClassicTa
 				logger.Warn("remapped realtime-only WebSocket fallback model to HTTP planner model", "from_model", fbResolved.RemappedFromModel, "to_model", fbResolved.Model)
 			}
 			fbSendImage := shouldSendPlannerImages(persistedCfg, fbResolved, groundingMode)
-			fbPlanner, closeFB, fbErr := buildHTTPPlanner(fbResolved, fbSendImage)
+			fbPlanner, closeFB, fbErr := buildPlanner(fbResolved, fbSendImage)
 			if fbErr != nil {
 				logger.Warn("init classic fallback planner failed; continuing with primary only", "err", fbErr)
 			} else {

@@ -349,9 +349,33 @@ func resolveClassicPlannerSettings(opts classicPlannerResolveOpts) (resolvedClas
 		)
 
 	case config.ProviderMiniCPM:
-		return resolvedClassicPlanner{}, cfg, errors.New(
-			"classic planner: MiniCPM-o 5.5 (semantic-v5 full-duplex WebSocket) is a Realtime Tutor provider; enable L3 General LLM in Settings -> Models & Keys (or point L3 Planner to a local Ollama/llama-server endpoint) for multi-step controlled execution",
-		)
+		ep := strings.TrimSpace(cfg.Provider.MiniCPMEndpoint)
+		if ep == "" {
+			ep = config.DefaultMiniCPMEndpoint
+		}
+		verified, vErr := config.VerifyMiniCPMWSEndpointWithPolicy(ep, cfg.Privacy.AllowLANPlaintextHTTP)
+		if vErr != nil {
+			return resolvedClassicPlanner{}, cfg, fmt.Errorf("classic planner: invalid minicpm endpoint: %w", vErr)
+		}
+		// Strict loopback/LAN credential isolation (Astra P0 #1):
+		// NEVER read or forward stored cloud API key to local/LAN endpoints.
+		var key []byte
+		if !config.IsKeylessMiniCPMEndpoint(verified, cfg.Privacy.AllowLANPlaintextHTTP) {
+			k, err := secretGetFn(config.SecretKeyMiniCPMAPIKey)
+			if err != nil || len(bytes.TrimSpace(k)) == 0 {
+				return resolvedClassicPlanner{}, cfg, fmt.Errorf(
+					"classic planner: API key missing for remote MiniCPM-o endpoint (set %s in Keychain)",
+					config.SecretKeyMiniCPMAPIKey,
+				)
+			}
+			key = bytes.TrimSpace(k)
+		}
+		return resolvedClassicPlanner{
+			Endpoint: verified,
+			Model:    cfg.Provider.ActiveModel(),
+			APIKey:   key,
+			Source:   "minicpm_native",
+		}, cfg, nil
 	}
 
 	return resolvedClassicPlanner{}, cfg, fmt.Errorf(
@@ -608,6 +632,9 @@ func buildRuntimeVLMGrounderWithPolicy(cfg config.GroundingConfig, localCfg conf
 func shouldSendPlannerImages(persistedCfg config.Config, resolved resolvedClassicPlanner, groundingMode string) bool {
 	if groundingMode == string(config.GroundingModeAXOnly) {
 		return false
+	}
+	if resolved.Source == "minicpm_native" {
+		return true
 	}
 	if resolved.Source == "vendor_fallback_secondary" || resolved.Source == "config.provider.custom" {
 		return isValidPlannerImageEndpoint(resolved.Endpoint)

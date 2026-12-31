@@ -185,6 +185,8 @@ type SessionCore struct {
 	hfMu                  sync.Mutex
 	hfFrames              []tutor.AudioFrame
 	hfEpoch               uint64
+	hfLastObsAt           time.Time
+	hfStreamTurnID        string
 	sleepWake             *media.SleepWakeController
 	ledger                *tutor.SessionLedger
 	scheduler             *tutor.PoliteScheduler

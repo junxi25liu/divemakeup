@@ -298,6 +298,7 @@ type TutorEngine struct {
 	stopGen                uint64
 	turnSeq                uint64
 	activeTurnID           string
+	activeTurnIsDuplex     bool
 	lastStopDetail         string
 	activeTurnEpoch        uint64
 	activeTurnAudioStarted bool
@@ -674,6 +675,250 @@ func (e *TutorEngine) SetMicMutedHint(ctx context.Context, muted bool) {
 	_ = mp.SendMuteHint(hintCtx, muted)
 }
 
+type duplexPendingClearer interface {
+	ClearPendingAudio()
+}
+
+// SupportsContinuousAudioStream reports whether the active realtime provider supports
+// true full-duplex live audio streaming without waiting for end-of-utterance buffering.
+func (e *TutorEngine) SupportsContinuousAudioStream() bool {
+	if e == nil || e.provider == nil {
+		return false
+	}
+	if !e.provider.Capabilities().SupportsContinuousAudioStream {
+		return false
+	}
+	_, ok := e.provider.(realtime.DuplexStreamProvider)
+	return ok
+}
+
+func (e *TutorEngine) ensureDuplexTurnLocked(curEpoch uint64, audioBytes int64, hasObs bool) (string, context.Context, control.Reservation, bool, error) {
+	if e.activeTurnID != "" && e.activeTurnEpoch == curEpoch {
+		if !e.activeTurnIsDuplex {
+			return "", nil, control.Reservation{}, false, ErrTurnInProgress
+		}
+		return e.activeTurnID, context.Background(), control.Reservation{}, false, nil
+	}
+	switch e.stop.Phase() {
+	case control.SessionPhaseActive:
+	case control.SessionPhasePaused:
+		if !e.stop.ResumeFromPause(curEpoch) {
+			return "", nil, control.Reservation{}, false, ErrSessionNotActive
+		}
+	default:
+		return "", nil, control.Reservation{}, false, ErrSessionNotActive
+	}
+	estIn, estOut, estCost := estimateTurnReservation("", audioBytes, hasObs, e.policy.Provider())
+	res, err := e.budget.Reserve(estIn, estOut, estCost)
+	if err != nil {
+		return "", nil, control.Reservation{}, false, err
+	}
+	if prevCancel := e.activeTurnCancel; prevCancel != nil {
+		prevCancel()
+	}
+	e.turnSeq++
+	turnID := fmt.Sprintf("turn-%d", e.turnSeq)
+	turnCtx, turnCancel := context.WithCancel(context.Background())
+	turnCancelCopy := turnCancel
+	e.activeTurnID = turnID
+	e.activeTurnIsDuplex = true
+	e.activeTurnEpoch = curEpoch
+	e.activeTurnAudioStarted = false
+	e.activeTurnCancel = turnCancel
+	e.fastCancel.Store(&turnCancelCopy)
+	e.fastMuted.Store(false)
+	e.fastStopEpoch.Store(0)
+	e.fastMutedNextEpoch.Store(0)
+	e.awaitingFreshUserInput.Store(false)
+	e.specGate.resetLocked()
+	e.trackPendingReservationLocked(turnID, res)
+	e.turnsSubmitted.Add(1)
+	return turnID, turnCtx, res, true, nil
+}
+
+// AbortDuplexTurn cleanly terminates an active duplex streaming turn (e.g. short noise,
+// max duration hit, or privacy pause), cancelling its turn context, releasing any unbilled
+// budget reservation, and clearing buffered sub-second PCM in the provider.
+func (e *TutorEngine) AbortDuplexTurn(clearPendingAudio bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	var turnID string
+	var cancel context.CancelFunc
+	if e.activeTurnID != "" && e.activeTurnIsDuplex {
+		turnID = e.activeTurnID
+		cancel = e.activeTurnCancel
+		e.activeTurnID = ""
+		e.activeTurnIsDuplex = false
+		e.activeTurnCancel = nil
+	}
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if turnID != "" {
+		e.abortTurnAndReleaseReservation(turnID)
+	}
+	if clearPendingAudio && e.provider != nil {
+		if c, ok := e.provider.(duplexPendingClearer); ok {
+			c.ClearPendingAudio()
+		}
+	}
+}
+
+// StreamAudioFrame validates epoch/session/privacy/budget invariants and streams one live microphone
+// PCM16LE frame (and optional 1 FPS privacy-filtered ObservationSnapshot) directly to a
+// DuplexStreamProvider without waiting for utterance completion.
+func (e *TutorEngine) StreamAudioFrame(ctx context.Context, frame AudioFrame, obs *domain.ObservationSnapshot, obsSrc ObservationSource) (string, error) {
+	if e == nil || e.provider == nil {
+		return "", ErrSessionNotActive
+	}
+	dp, ok := e.provider.(realtime.DuplexStreamProvider)
+	if !ok || !e.provider.Capabilities().SupportsContinuousAudioStream {
+		return "", ErrAudioInputNotSupported
+	}
+	if !e.policy.MicAllowed() {
+		return "", ErrMicNotAllowed
+	}
+
+	e.mu.Lock()
+	if e.lifecycle == lifecycleClosed || e.closing.Load() {
+		e.mu.Unlock()
+		return "", ErrEngineClosed
+	}
+	if e.lifecycle != lifecycleRunning {
+		e.mu.Unlock()
+		return "", ErrSessionNotActive
+	}
+	curEpoch := e.epochs.Current()
+	curStopGen := e.stopGen
+	e.mu.Unlock()
+
+	if frame.SessionID != e.policy.SessionID() || frame.Epoch == 0 || frame.Epoch != curEpoch {
+		return "", ErrStaleTurnEpoch
+	}
+
+	var snapCopy *domain.ObservationSnapshot
+	if obs != nil {
+		snap, err := e.validateAndPrepareObservation(*obs, obsSrc, curEpoch)
+		if err != nil {
+			return "", err
+		}
+		snapCopy = &snap
+	}
+
+	e.mu.Lock()
+	if e.lifecycle != lifecycleRunning || e.closing.Load() {
+		e.mu.Unlock()
+		return "", ErrEngineClosed
+	}
+	if e.stopGen != curStopGen || !e.epochs.IsValid(curEpoch) {
+		e.mu.Unlock()
+		return "", ErrStaleTurnEpoch
+	}
+	turnID, _, _, createdNew, err := e.ensureDuplexTurnLocked(curEpoch, int64(len(frame.PCM16)), snapCopy != nil)
+	if err != nil {
+		e.mu.Unlock()
+		if errors.Is(err, control.ErrBudgetExhausted) {
+			e.dispatchStop(control.StopRequest{
+				Source: control.StopSourceBudgetExhausted,
+				Mode:   control.StopModeEndSession,
+				Detail: err.Error(),
+			})
+		}
+		return "", err
+	}
+	if snapCopy != nil {
+		if err := e.frames.BeginPending(turnID, *snapCopy); err != nil {
+			e.mu.Unlock()
+			if createdNew {
+				e.abortTurnAndReleaseReservation(turnID)
+			}
+			return "", err
+		}
+	}
+	e.mu.Unlock()
+
+	if err := dp.StreamDuplexAudio(ctx, curEpoch, turnID, frame.PCM16, snapCopy); err != nil {
+		if snapCopy != nil {
+			e.frames.RollbackPending(snapCopy.ObservationID)
+		}
+		if createdNew {
+			e.abortTurnAndReleaseReservation(turnID)
+		}
+		return "", err
+	}
+	if snapCopy != nil {
+		e.frames.CommitPending(snapCopy.ObservationID)
+	}
+	audioSec := float64(len(frame.PCM16)) / float64(defaultAudioBytesPerSec)
+	frameCnt := int64(0)
+	if snapCopy != nil {
+		frameCnt = 1
+	}
+	if audioSec > 0 || frameCnt > 0 {
+		if mErr := e.budget.RecordMedia(audioSec, 0, frameCnt); errors.Is(mErr, control.ErrBudgetExhausted) {
+			e.dispatchStop(control.StopRequest{
+				Source: control.StopSourceBudgetExhausted,
+				Mode:   control.StopModeEndSession,
+				Detail: mErr.Error(),
+			})
+			return turnID, mErr
+		}
+	}
+	return turnID, nil
+}
+
+// FlushAudioStream flushes any trailing sub-second audio buffered in a DuplexStreamProvider
+// once the user pauses speaking, strictly validating and rolling back any observation on error.
+func (e *TutorEngine) FlushAudioStream(ctx context.Context, obs *domain.ObservationSnapshot, obsSrc ObservationSource) (string, error) {
+	if e == nil || e.provider == nil {
+		return "", ErrSessionNotActive
+	}
+	dp, ok := e.provider.(realtime.DuplexStreamProvider)
+	if !ok || !e.provider.Capabilities().SupportsContinuousAudioStream {
+		return "", nil
+	}
+
+	e.mu.Lock()
+	if e.lifecycle != lifecycleRunning || e.closing.Load() {
+		e.mu.Unlock()
+		return "", ErrSessionNotActive
+	}
+	curEpoch := e.epochs.Current()
+	turnID := e.activeTurnID
+	isDuplex := e.activeTurnIsDuplex
+	e.mu.Unlock()
+
+	if turnID == "" || !isDuplex {
+		return "", nil
+	}
+
+	var snapCopy *domain.ObservationSnapshot
+	if obs != nil {
+		snap, err := e.validateAndPrepareObservation(*obs, obsSrc, curEpoch)
+		if err != nil {
+			return "", err
+		}
+		if err := e.frames.BeginPending(turnID, snap); err != nil {
+			return "", err
+		}
+		snapCopy = &snap
+	}
+	if err := dp.FlushDuplexAudio(ctx, curEpoch, turnID, snapCopy); err != nil {
+		if snapCopy != nil {
+			e.frames.RollbackPending(snapCopy.ObservationID)
+		}
+		return "", err
+	}
+	if snapCopy != nil {
+		e.frames.CommitPending(snapCopy.ObservationID)
+	}
+	return turnID, nil
+}
+
 func (e *TutorEngine) rollbackStart() {
 	e.mu.Lock()
 	if e.lifecycle == lifecycleStarting {
@@ -823,6 +1068,7 @@ func (e *TutorEngine) SubmitTurn(ctx context.Context, req TurnRequest) (string, 
 	turnCtx, turnCancel := context.WithCancel(context.Background())
 	turnCancelCopy := turnCancel
 	e.activeTurnID = turnID
+	e.activeTurnIsDuplex = false
 	e.activeTurnEpoch = curEpoch
 	e.activeTurnAudioStarted = false
 	e.activeTurnCancel = turnCancel
@@ -1481,6 +1727,7 @@ func (e *TutorEngine) completeActiveTurn(turnID string) {
 		cancel = e.activeTurnCancel
 		e.activeTurnCancel = nil
 		e.activeTurnID = ""
+		e.activeTurnIsDuplex = false
 		e.activeTurnEpoch = 0
 		e.activeTurnAudioStarted = false
 		e.fastCancel.Store(nil)

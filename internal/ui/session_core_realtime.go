@@ -1181,6 +1181,9 @@ func (c *SessionCore) InterruptReply(source control.StopSource, detail string) c
 	if eng != nil {
 		rep := eng.InterruptReply(source, detail)
 		gate.Reset(rep.NewEpoch)
+		if upd, ok := c.mic.(interface{ UpdateStreamEpoch(uint64) }); ok && rep.NewEpoch > 0 {
+			upd.UpdateStreamEpoch(rep.NewEpoch)
+		}
 		c.resetHandsFreeBuffers(rep.NewEpoch)
 		c.notifyPhase(rep.ResultPhase, rep.NewEpoch)
 		return rep

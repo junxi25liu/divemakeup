@@ -219,6 +219,30 @@ func (a *mygoMicAdapter) RMSMeter() *AtomicRMSMeter {
 	return a.ensureRMSMeterLocked()
 }
 
+// UpdateStreamEpoch advances the active hands-free microphone stream's epoch after a barge-in
+// interrupt and drains any stale queued frames belonging to prior epochs (Astra P1 #6).
+func (a *mygoMicAdapter) UpdateStreamEpoch(newEpoch uint64) {
+	if a == nil || newEpoch == 0 {
+		return
+	}
+	a.mu.Lock()
+	capHandle := a.capturer
+	sink := a.streamSink
+	a.mu.Unlock()
+	if capHandle != nil {
+		capHandle.UpdateActiveEpoch(newEpoch)
+	}
+	if sink != nil {
+		for {
+			select {
+			case <-sink:
+			default:
+				return
+			}
+		}
+	}
+}
+
 func (a *mygoMicAdapter) appendFrameLocked(capHandle *mygoadapter.MicCapturer, fr mygoadapter.MicFrame) (bool, func(uint64), uint64) {
 	if a.curSessionID == "" || a.capExceeded {
 		return false, nil, 0
