@@ -2016,6 +2016,7 @@ func renderPrimaryDetailPane(ctx *ui.Context, state *SettingsState, lang Languag
 			{"gemini", c.ProviderGeminiName, activeProv == config.ProviderGemini, func() { selectNonLocal(config.ProviderGemini) }},
 			{"openai", c.ProviderOpenAIName, activeProv == config.ProviderOpenAI, func() { selectNonLocal(config.ProviderOpenAI) }},
 			{"doubao", v050Label(lang, "provider_doubao_name"), activeProv == config.ProviderDoubao, func() { selectNonLocal(config.ProviderDoubao) }},
+			{"minicpm", v050Label(lang, "provider_minicpm_name"), activeProv == config.ProviderMiniCPM, func() { selectNonLocal(config.ProviderMiniCPM) }},
 			{"custom", c.ProviderCustomName, activeProv == config.ProviderCustom && !inLocalView, func() { state.SelectPrimaryCustomCloud() }},
 			{"local", v050Label(lang, "provider_local_engine"), inLocalView, func() {
 				state.SelectPrimaryLocalEngine(state.LocalLLM.EffectiveMode())
@@ -2104,6 +2105,24 @@ func renderPrimaryDetailPane(ctx *ui.Context, state *SettingsState, lang Languag
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 					ui.Text(modelsV042Label(lang, "field_voice")).Style(styleBodyLabel)
 					ui.TextInput(state.DoubaoVoice).Placeholder(config.DefaultDoubaoVoice).Style(ccInputStyle, s.Grow(1)).Label("Doubao · " + modelsV042Label(lang, "field_voice"))
+				})
+			}
+		case activeProv == config.ProviderMiniCPM:
+			renderModelVersionWithChips(c.SettingsModelVersion, state.MiniCPMModel, config.DefaultMiniCPMModel, config.MiniCPMRealtimePresets())
+			if state.MiniCPMEndpoint != nil {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Text(v050Label(lang, "minicpm_endpoint_label")).Style(styleBodyLabel)
+					ui.TextInput(state.MiniCPMEndpoint).Placeholder(config.DefaultMiniCPMEndpoint).Style(ccInputStyle, s.Grow(1)).Label("MiniCPM-o · " + v050Label(lang, "minicpm_endpoint_label"))
+				})
+				ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(5)).Children(func() {
+					curEP := strings.TrimSpace(signalStr(state.MiniCPMEndpoint))
+					renderPresetChipStyled("Gateway (:8066/v1/realtime)", curEP == config.DefaultMiniCPMEndpoint, true, func() {
+						state.MiniCPMEndpoint.Set(config.DefaultMiniCPMEndpoint)
+					})
+					const directEP = "ws://127.0.0.1:19095/backend"
+					renderPresetChipStyled("Direct llama-omni (:19095/backend)", curEP == directEP, true, func() {
+						state.MiniCPMEndpoint.Set(directEP)
+					})
 				})
 			}
 		case inLocalView:
@@ -2256,7 +2275,8 @@ func renderPrimaryDetailPane(ctx *ui.Context, state *SettingsState, lang Languag
 					draftSig = vs
 				}
 			}
-			isLoopback := activeProv == config.ProviderCustom && config.IsKeylessLocalEndpoint(signalStr(state.CustomBaseURL), state.allowLANPlaintextHTTP())
+			isLoopback := (activeProv == config.ProviderCustom && config.IsKeylessLocalEndpoint(signalStr(state.CustomBaseURL), state.allowLANPlaintextHTTP())) ||
+				(activeProv == config.ProviderMiniCPM && config.IsKeylessMiniCPMEndpoint(signalStr(state.MiniCPMEndpoint), state.allowLANPlaintextHTTP()))
 			renderRoleKeyBlock(ctx, state, lang, c, keyBlockOpts{
 				slot:          sk,
 				draftSig:      draftSig,

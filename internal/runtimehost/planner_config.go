@@ -347,6 +347,11 @@ func resolveClassicPlannerSettings(opts classicPlannerResolveOpts) (resolvedClas
 		return resolvedClassicPlanner{}, cfg, errors.New(
 			"classic planner: Doubao Voice Realtime (openspeech.bytedance.com) has no default Chat/VL fallback; enable L3 General LLM in Settings -> Models & Keys with your Volcengine Ark endpoint/model and separate Volcengine Ark API key",
 		)
+
+	case config.ProviderMiniCPM:
+		return resolvedClassicPlanner{}, cfg, errors.New(
+			"classic planner: MiniCPM-o 5.5 (semantic-v5 full-duplex WebSocket) is a Realtime Tutor provider; enable L3 General LLM in Settings -> Models & Keys (or point L3 Planner to a local Ollama/llama-server endpoint) for multi-step controlled execution",
+		)
 	}
 
 	return resolvedClassicPlanner{}, cfg, fmt.Errorf(

@@ -606,6 +606,14 @@ var v050Dict = map[string]locale8{
 		zh: "豆包实时语音", tw: "豆包即時語音", en: "Doubao Realtime", ja: "Doubao リアルタイム",
 		de: "Doubao Realtime", ko: "Doubao 실시간", es: "Doubao en vivo", fr: "Doubao temps réel",
 	},
+	"provider_minicpm_name": {
+		zh: "MiniCPM-o 全双工", tw: "MiniCPM-o 全雙工", en: "MiniCPM-o Duplex", ja: "MiniCPM-o 全二重",
+		de: "MiniCPM-o Duplex", ko: "MiniCPM-o 전이중", es: "MiniCPM-o Dúplex", fr: "MiniCPM-o Duplex",
+	},
+	"minicpm_endpoint_label": {
+		zh: "WebSocket 地址（semantic-v5）", tw: "WebSocket 位址（semantic-v5）", en: "WebSocket URL (semantic-v5)", ja: "WebSocket URL (semantic-v5)",
+		de: "WebSocket-URL (semantic-v5)", ko: "WebSocket URL (semantic-v5)", es: "URL WebSocket (semantic-v5)", fr: "URL WebSocket (semantic-v5)",
+	},
 	"vendor_doubao": {
 		zh: "豆包实时语音（火山语音）", tw: "豆包即時語音（火山語音）", en: "Doubao Voice (openspeech)", ja: "Doubao 音声 (openspeech)",
 		de: "Doubao Sprache (openspeech)", ko: "Doubao 음성 (openspeech)", es: "Doubao Voz (openspeech)", fr: "Doubao Voix (openspeech)",

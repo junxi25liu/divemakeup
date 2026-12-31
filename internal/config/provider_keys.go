@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const validProviderSecretSlotList = "openai, anthropic (claude), gemini (google), qwen (dashscope, bailian), deepseek, opencode-go (opencode_go), openrouter, trustedrouter, moss, doubao, volc-ark (volc_ark), groq, siliconflow, bigmodel (zhipu, glm), modelscope, vercel-gateway (vercel_gateway), custom, lemonade, omlx"
+const validProviderSecretSlotList = "openai, anthropic (claude), gemini (google), qwen (dashscope, bailian), deepseek, opencode-go (opencode_go), openrouter, trustedrouter, moss, doubao, minicpm (cpm), volc-ark (volc_ark), groq, siliconflow, bigmodel (zhipu, glm), modelscope, vercel-gateway (vercel_gateway), custom, lemonade, omlx"
 
 // IsUnsafeProviderArg reports whether raw looks like an accidentally leaked credential
 // or malformed flag value rather than a plain provider identifier.
@@ -78,6 +78,8 @@ func ResolveProviderSecretSlot(name string) (SecretKey, ProviderID, error) {
 		return SecretKeyMOSSAPIKey, "", nil
 	case "doubao":
 		return SecretKeyDoubaoAPIKey, ProviderDoubao, nil
+	case "minicpm", "cpm":
+		return SecretKeyMiniCPMAPIKey, ProviderMiniCPM, nil
 	case "volc-ark", "volc_ark":
 		return SecretKeyVolcArkAPIKey, "", nil
 	case "groq":

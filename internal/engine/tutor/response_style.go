@@ -25,7 +25,7 @@ func (e *TutorEngine) builtStyle() config.ResponseStyle {
 
 func (e *TutorEngine) fixesInstructionsPerSession() bool {
 	switch e.policy.Provider() {
-	case config.ProviderQwen, config.ProviderGemini, config.ProviderOpenAI, config.ProviderDoubao:
+	case config.ProviderQwen, config.ProviderGemini, config.ProviderOpenAI, config.ProviderDoubao, config.ProviderMiniCPM:
 		return true
 	default:
 		return false

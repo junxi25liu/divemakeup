@@ -276,6 +276,14 @@ func RequiredThirdPartyAIProviders(cfg config.Config) []ThirdPartyAIProviderInfo
 			SendsAudio:   micActive,
 			SendsText:    true,
 		})
+	case config.ProviderMiniCPM:
+		ep := strings.TrimSpace(cfg.Provider.MiniCPMEndpoint)
+		if ep == "" {
+			ep = config.DefaultMiniCPMEndpoint
+		}
+		if info, remote := classifyRemoteAIURL(ep, shareActive, micActive, true); remote {
+			mergeThirdPartyProvider(byID, info)
+		}
 	case config.ProviderCustom:
 		if info, remote := classifyRemoteAIURL(cfg.Provider.CustomBaseURL, shareActive, false, true); remote {
 			mergeThirdPartyProvider(byID, info)

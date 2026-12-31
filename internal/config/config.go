@@ -80,12 +80,13 @@ var (
 type ProviderID string
 
 const (
-	ProviderMock   ProviderID = "mock"
-	ProviderQwen   ProviderID = "qwen"
-	ProviderGemini ProviderID = "gemini"
-	ProviderOpenAI ProviderID = "openai"
-	ProviderDoubao ProviderID = "doubao"
-	ProviderCustom ProviderID = "custom"
+	ProviderMock    ProviderID = "mock"
+	ProviderQwen    ProviderID = "qwen"
+	ProviderGemini  ProviderID = "gemini"
+	ProviderOpenAI  ProviderID = "openai"
+	ProviderDoubao  ProviderID = "doubao"
+	ProviderMiniCPM ProviderID = "minicpm"
+	ProviderCustom  ProviderID = "custom"
 )
 
 // CustomProtocol selects the HTTP wire protocol for user-defined multimodal models.
@@ -258,11 +259,14 @@ const (
 	DoubaoSeedRealtimePath     = "/api/v3/realtime"
 	EndpointDoubaoSeedRealtime = "wss://openspeech.bytedance.com" + DoubaoSeedRealtimePath
 
+	DefaultMiniCPMEndpoint = "ws://127.0.0.1:8066/v1/realtime"
+
 	DefaultQwenModel                   = "qwen3.8-omni-flash-realtime"
 	DefaultGeminiModel                 = "gemini-4-live"
 	DefaultOpenAIModel                 = "gpt-realtime-2.1"
 	DefaultDoubaoModel                 = "1.3.0.0" // Official Volcengine Doubao-Seed-Realtime-1.0 session.model ID.
 	DefaultDoubaoVoice                 = "zh_female_vv_jupiter_bigtts"
+	DefaultMiniCPMModel                = "MiniCPM-o-5.5"
 	DefaultCustomProtocol              = CustomProtocolOpenAI
 	DefaultCustomBaseURL               = "https://api.openai.com/v1"
 	DefaultCustomModel                 = "gpt-6.2-sol"
@@ -705,6 +709,8 @@ type ProviderConfig struct {
 	OpenAIServiceTier  string         `yaml:"openai_service_tier,omitempty" json:"openai_service_tier,omitempty"`
 	DoubaoModel        string         `json:"doubao_model,omitempty"`
 	DoubaoVoice        string         `json:"doubao_voice,omitempty"`
+	MiniCPMEndpoint    string         `json:"minicpm_endpoint,omitempty"`
+	MiniCPMModel       string         `json:"minicpm_model,omitempty"`
 	OpenRouterRealtime bool           `json:"openrouter_realtime,omitempty"`
 	OpenAIResponsesWS  bool           `json:"openai_responses_ws,omitempty"`
 	CustomProtocol     CustomProtocol `json:"custom_protocol,omitempty"`
@@ -983,6 +989,8 @@ func DefaultConfig() Config {
 			OpenAIModel:       DefaultOpenAIModel,
 			DoubaoModel:       DefaultDoubaoModel,
 			DoubaoVoice:       DefaultDoubaoVoice,
+			MiniCPMEndpoint:   DefaultMiniCPMEndpoint,
+			MiniCPMModel:      DefaultMiniCPMModel,
 			CustomProtocol:    DefaultCustomProtocol,
 			CustomBaseURL:     DefaultCustomBaseURL,
 			CustomModel:       DefaultCustomModel,
@@ -1112,7 +1120,7 @@ func (c Config) Validate() error {
 		return fmt.Errorf("%w: got %d want %d", ErrUnsupportedSchemaVersion, c.SchemaVersion, CurrentSchemaVersion)
 	}
 	switch c.Provider.Active {
-	case ProviderMock, ProviderQwen, ProviderGemini, ProviderOpenAI, ProviderDoubao, ProviderCustom:
+	case ProviderMock, ProviderQwen, ProviderGemini, ProviderOpenAI, ProviderDoubao, ProviderMiniCPM, ProviderCustom:
 	default:
 		return fmt.Errorf("%w: unsupported provider %q", ErrInvalidConfig, c.Provider.Active)
 	}
@@ -1140,6 +1148,18 @@ func (c Config) Validate() error {
 	}
 	if err := validateShortIdentifier("doubao_voice", c.Provider.DoubaoVoice, maxModelNameLen, false); err != nil {
 		return err
+	}
+	if err := validateShortIdentifier("minicpm_model", c.Provider.MiniCPMModel, maxModelNameLen, false); err != nil {
+		return err
+	}
+	if c.Provider.Active == ProviderMiniCPM || strings.TrimSpace(c.Provider.MiniCPMEndpoint) != "" {
+		ep := strings.TrimSpace(c.Provider.MiniCPMEndpoint)
+		if ep == "" {
+			ep = DefaultMiniCPMEndpoint
+		}
+		if _, err := VerifyMiniCPMWSEndpointWithPolicy(ep, c.Privacy.AllowLANPlaintextHTTP); err != nil {
+			return err
+		}
 	}
 	switch c.Provider.CustomProtocol {
 	case "", CustomProtocolOpenAI, CustomProtocolOpenAIResponses, CustomProtocolAnthropic:
@@ -1464,6 +1484,12 @@ func (p ProviderConfig) ActiveModel() string {
 			return DefaultDoubaoModel
 		}
 		return m
+	case ProviderMiniCPM:
+		m := strings.TrimSpace(p.MiniCPMModel)
+		if m == "" {
+			return DefaultMiniCPMModel
+		}
+		return m
 	case ProviderCustom:
 		return strings.TrimSpace(p.CustomModel)
 	case ProviderMock:
@@ -1670,6 +1696,8 @@ func (p ProviderConfig) ActiveSecretKey() SecretKey {
 		return SecretKeyOpenAIAPIKey
 	case ProviderDoubao:
 		return SecretKeyDoubaoAPIKey
+	case ProviderMiniCPM:
+		return SecretKeyMiniCPMAPIKey
 	case ProviderCustom:
 		return SecretKeyCustomAPIKey
 	default:
@@ -1786,6 +1814,12 @@ func ResolveVerifiedEndpointWithPolicy(p ProviderConfig, allowLANPlaintext bool)
 			return "", err
 		}
 		return EndpointDoubaoSeedRealtime, nil
+	case ProviderMiniCPM:
+		ep := strings.TrimSpace(p.MiniCPMEndpoint)
+		if ep == "" {
+			ep = DefaultMiniCPMEndpoint
+		}
+		return VerifyMiniCPMWSEndpointWithPolicy(ep, allowLANPlaintext)
 	case ProviderCustom:
 		return VerifyCustomHTTPEndpointWithPolicy(p.CustomBaseURL, allowLANPlaintext)
 	default:
@@ -1823,6 +1857,99 @@ func IsLoopbackEndpoint(raw string) bool {
 		return false
 	}
 	return (u.Scheme == "http" || u.Scheme == "https") && IsLoopbackHost(u.Hostname())
+}
+
+// IsLoopbackWSEndpoint reports whether raw parses as a ws/wss URL targeting a loopback host.
+func IsLoopbackWSEndpoint(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "ws" || u.Scheme == "wss") && IsLoopbackHost(u.Hostname())
+}
+
+// IsKeylessMiniCPMEndpoint reports whether rawURL is a valid local MiniCPM-o WebSocket endpoint
+// where an API key is optional: always true for loopback ws/wss endpoints (including empty string,
+// which resolves to DefaultMiniCPMEndpoint), and true for explicit-port RFC1918/IPv6-ULA LAN ws://
+// endpoints when allowLANPlaintext is enabled.
+func IsKeylessMiniCPMEndpoint(rawURL string, allowLANPlaintext bool) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		trimmed = DefaultMiniCPMEndpoint
+	}
+	if IsLoopbackWSEndpoint(trimmed) {
+		return true
+	}
+	if !allowLANPlaintext {
+		return false
+	}
+	clean, err := VerifyMiniCPMWSEndpointWithPolicy(trimmed, true)
+	if err != nil {
+		return false
+	}
+	u, err := url.Parse(clean)
+	if err != nil || u.Scheme != "ws" {
+		return false
+	}
+	return isAllowedLANPlaintextHost(strings.ToLower(u.Hostname()), u.Port())
+}
+
+// VerifyMiniCPMWSEndpoint validates a MiniCPM-o 5.5 semantic-v5 WebSocket endpoint with LAN plaintext
+// disabled (wss:// for remote hosts; ws:// allowed only on loopback).
+func VerifyMiniCPMWSEndpoint(raw string) (string, error) {
+	return VerifyMiniCPMWSEndpointWithPolicy(raw, false)
+}
+
+// VerifyMiniCPMWSEndpointWithPolicy validates a MiniCPM-o 5.5 semantic-v5 WebSocket endpoint:
+//   - Requires wss:// for remote hosts;
+//   - Always allows ws:// for loopback hosts (127.0.0.1 / localhost / ::1);
+//   - When allowLANPlaintext is true, additionally allows ws:// ONLY for numeric RFC1918 IPv4
+//     or IPv6 ULA (excluding cloud IMDS and link-local) with an explicit port;
+//   - Forbids embedded userinfo credentials, fragments, and control characters.
+func VerifyMiniCPMWSEndpointWithPolicy(raw string, allowLANPlaintext bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: minicpm_endpoint is required", ErrDisallowedEndpoint)
+	}
+	if len(trimmed) > maxCustomURLLen {
+		return "", fmt.Errorf("%w: minicpm_endpoint exceeds %d bytes", ErrDisallowedEndpoint, maxCustomURLLen)
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || r == '\n' || r == '\r' || r == '\t' {
+			return "", fmt.Errorf("%w: minicpm_endpoint contains control characters", ErrDisallowedEndpoint)
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: malformed minicpm_endpoint", ErrDisallowedEndpoint)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%w: minicpm_endpoint userinfo credentials forbidden", ErrDisallowedEndpoint)
+	}
+	if u.Fragment != "" {
+		return "", fmt.Errorf("%w: minicpm_endpoint must not contain fragment", ErrDisallowedEndpoint)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("%w: minicpm_endpoint host is required", ErrDisallowedEndpoint)
+	}
+	switch u.Scheme {
+	case "wss":
+	case "ws":
+		if IsLoopbackHost(host) {
+			break
+		}
+		if allowLANPlaintext && isAllowedLANPlaintextHost(host, u.Port()) {
+			break
+		}
+		if allowLANPlaintext {
+			return "", fmt.Errorf("%w: plain ws:// with allow_lan_plaintext_http requires loopback or numeric RFC1918/IPv6-ULA IP with explicit port", ErrDisallowedEndpoint)
+		}
+		return "", fmt.Errorf("%w: plain ws:// is allowed only for localhost/127.0.0.1; use wss:// for remote endpoints", ErrDisallowedEndpoint)
+	default:
+		return "", fmt.Errorf("%w: minicpm_endpoint scheme must be wss (or ws for localhost)", ErrDisallowedEndpoint)
+	}
+	return u.String(), nil
 }
 
 var (
@@ -2000,7 +2127,7 @@ func OpenCodeSessionHeader(rawURL, scope, seed string) (name, value string, ok b
 // or loopback URLs.
 func ClassifyRemoteAIProviderID(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" || IsLoopbackEndpoint(trimmed) {
+	if trimmed == "" || IsLoopbackEndpoint(trimmed) || IsLoopbackWSEndpoint(trimmed) {
 		return ""
 	}
 	u, err := url.Parse(trimmed)
@@ -2012,6 +2139,9 @@ func ClassifyRemoteAIProviderID(rawURL string) string {
 		return ""
 	}
 	switch {
+	case host == "modelbest.cn" || strings.HasSuffix(host, ".modelbest.cn") ||
+		host == "modelbest.ai" || strings.HasSuffix(host, ".modelbest.ai"):
+		return "minicpm"
 	case host == "deepseek.com" || strings.HasSuffix(host, ".deepseek.com"):
 		return "deepseek"
 	case host == "anthropic.com" || strings.HasSuffix(host, ".anthropic.com"):

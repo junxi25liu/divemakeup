@@ -227,6 +227,9 @@ func (p SessionPolicy) LocalLLM() LocalLLMConfig       { return p.localLLM }
 func (p SessionPolicy) CustomAPIKeyOptional() bool {
 	return p.provider == ProviderCustom && IsKeylessLocalEndpoint(p.endpoint, p.allowLANPlaintextHTTP)
 }
+func (p SessionPolicy) MiniCPMAPIKeyOptional() bool {
+	return p.provider == ProviderMiniCPM && IsKeylessMiniCPMEndpoint(p.endpoint, p.allowLANPlaintextHTTP)
+}
 func (p SessionPolicy) WorkspaceID() string                  { return p.workspaceID }
 func (p SessionPolicy) SecretKey() SecretKey                 { return p.secretKey }
 func (p SessionPolicy) DecisionStrategy() DecisionStrategy   { return p.decisionStrategy }

@@ -14,6 +14,7 @@ import (
 	customprov "github.com/web-casa/divemakeup/internal/adapters/realtime/custom"
 	doubaoprov "github.com/web-casa/divemakeup/internal/adapters/realtime/doubao"
 	"github.com/web-casa/divemakeup/internal/adapters/realtime/gemini"
+	minicpmprov "github.com/web-casa/divemakeup/internal/adapters/realtime/minicpm"
 	mockprov "github.com/web-casa/divemakeup/internal/adapters/realtime/mock"
 	openaiprov "github.com/web-casa/divemakeup/internal/adapters/realtime/openai"
 	"github.com/web-casa/divemakeup/internal/adapters/realtime/qwen"
@@ -130,6 +131,20 @@ func defaultProviderBuilderWithSTTOverrideAndConfig(
 			Budget:            budget,
 			Voice:             doubaoVoice,
 			LanguageDirective: langDirective,
+		})
+	case config.ProviderMiniCPM:
+		if secrets == nil {
+			if policy.MiniCPMAPIKeyOptional() {
+				secrets = config.NewMemorySecretStore()
+			} else {
+				return nil, config.ErrSecretStoreUnsupported
+			}
+		}
+		return minicpmprov.NewProvider(minicpmprov.Options{
+			Secrets:           secrets,
+			Budget:            budget,
+			LanguageDirective: langDirective,
+			TextOnly:          policy.Speech().RealtimeTextOnly,
 		})
 	case config.ProviderCustom:
 		if secrets == nil {
@@ -505,7 +520,8 @@ func (c *SessionCore) StartLiveSession(ctx context.Context) error {
 	var secretReader config.SecretReader
 	var resolvedPrimarySlot config.SecretKey
 	if sk := cfg.Provider.ActiveSecretKey(); sk != "" {
-		keyOptional := cfg.Provider.Active == config.ProviderCustom && config.IsKeylessLocalEndpoint(cfg.Provider.CustomBaseURL, cfg.Privacy.AllowLANPlaintextHTTP)
+		keyOptional := (cfg.Provider.Active == config.ProviderCustom && config.IsKeylessLocalEndpoint(cfg.Provider.CustomBaseURL, cfg.Privacy.AllowLANPlaintextHTTP)) ||
+			(cfg.Provider.Active == config.ProviderMiniCPM && config.IsKeylessMiniCPMEndpoint(cfg.Provider.MiniCPMEndpoint, cfg.Privacy.AllowLANPlaintextHTTP))
 		if c.secrets == nil {
 			if keyOptional {
 				secretReader = config.NewMemorySecretStore()

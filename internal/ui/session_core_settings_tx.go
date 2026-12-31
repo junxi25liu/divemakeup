@@ -715,14 +715,17 @@ func (c *SessionCore) testProviderConnection(ctx context.Context, cfg config.Con
 		return customprov.ProbeConnectionWithPolicy(probeCtx, clean.Provider.EffectiveCustomProtocol(), clean.Provider.CustomBaseURL, clean.Provider.CustomModel, keyBytes, clean.Privacy.AllowLANPlaintextHTTP)
 	}
 
-	if c.secrets == nil && len(pr.overlay) == 0 {
+	keyOptional := clean.Provider.Active == config.ProviderMiniCPM && config.IsKeylessMiniCPMEndpoint(clean.Provider.MiniCPMEndpoint, clean.Privacy.AllowLANPlaintextHTTP)
+	if c.secrets == nil && len(pr.overlay) == 0 && !keyOptional {
 		return 0, config.ErrSecretStoreUnsupported
 	}
 	fallbacks := config.FallbackSecretKeysForPrimary(clean.Provider)
-	if has, _, err := config.HasSecretWithFallback(reader, sk, fallbacks...); err != nil {
-		return 0, err
-	} else if !has {
-		return 0, config.ErrSecretNotFound
+	if !keyOptional {
+		if has, _, err := config.HasSecretWithFallback(reader, sk, fallbacks...); err != nil {
+			return 0, err
+		} else if !has {
+			return 0, config.ErrSecretNotFound
+		}
 	}
 	if len(fallbacks) > 0 {
 		reader = primaryFallbackSecretReader{base: reader, primary: sk, fallbacks: fallbacks}

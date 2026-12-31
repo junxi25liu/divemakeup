@@ -88,6 +88,8 @@ type SettingsState struct {
 	OpenAIModel             *ui.Signal[string]
 	DoubaoModel             *ui.Signal[string]
 	DoubaoVoice             *ui.Signal[string]
+	MiniCPMEndpoint         *ui.Signal[string]
+	MiniCPMModel            *ui.Signal[string]
 	CustomProtocol          *ui.Signal[string]
 	CustomBaseURL           *ui.Signal[string]
 	CustomModel             *ui.Signal[string]
@@ -303,6 +305,14 @@ func NewSettingsState(langSig *ui.Signal[Language], initialCfg config.Config, ke
 	if doubaoVoice == "" {
 		doubaoVoice = config.DefaultDoubaoVoice
 	}
+	minicpmEndpoint := strings.TrimSpace(cfg.Provider.MiniCPMEndpoint)
+	if minicpmEndpoint == "" {
+		minicpmEndpoint = config.DefaultMiniCPMEndpoint
+	}
+	minicpmModel := strings.TrimSpace(cfg.Provider.MiniCPMModel)
+	if minicpmModel == "" {
+		minicpmModel = config.DefaultMiniCPMModel
+	}
 	customProto := string(cfg.Provider.EffectiveCustomProtocol())
 	customURL := strings.TrimSpace(cfg.Provider.CustomBaseURL)
 	if customURL == "" {
@@ -372,6 +382,8 @@ func NewSettingsState(langSig *ui.Signal[Language], initialCfg config.Config, ke
 		OpenAIModel:             ui.NewSignal(openaiModel),
 		DoubaoModel:             ui.NewSignal(doubaoModel),
 		DoubaoVoice:             ui.NewSignal(doubaoVoice),
+		MiniCPMEndpoint:         ui.NewSignal(minicpmEndpoint),
+		MiniCPMModel:            ui.NewSignal(minicpmModel),
 		CustomProtocol:          ui.NewSignal(customProto),
 		CustomBaseURL:           ui.NewSignal(customURL),
 		CustomModel:             ui.NewSignal(customModel),
@@ -697,6 +709,8 @@ func (st *SettingsState) providerProbeSignature() string {
 		serviceTier,
 		signalStr(st.DoubaoModel),
 		signalStr(st.DoubaoVoice),
+		signalStr(st.MiniCPMEndpoint),
+		signalStr(st.MiniCPMModel),
 		signalStr(st.CustomProtocol),
 		signalStr(st.CustomBaseURL),
 		signalStr(st.CustomModel),
@@ -858,6 +872,20 @@ func (st *SettingsState) syncFromConfigCore(cfg config.Config, keyConfigured boo
 			v = config.DefaultDoubaoVoice
 		}
 		st.DoubaoVoice.Set(v)
+	}
+	if st.MiniCPMEndpoint != nil {
+		ep := strings.TrimSpace(clean.Provider.MiniCPMEndpoint)
+		if ep == "" {
+			ep = config.DefaultMiniCPMEndpoint
+		}
+		st.MiniCPMEndpoint.Set(ep)
+	}
+	if st.MiniCPMModel != nil {
+		m := strings.TrimSpace(clean.Provider.MiniCPMModel)
+		if m == "" {
+			m = config.DefaultMiniCPMModel
+		}
+		st.MiniCPMModel.Set(m)
 	}
 	if !preserveDrafts {
 		st.KeyDraft.Set("")
@@ -1227,6 +1255,12 @@ func (st *SettingsState) BuildConfig() (config.Config, error) {
 	}
 	if st.DoubaoVoice != nil {
 		cfg.Provider.DoubaoVoice = strings.TrimSpace(st.DoubaoVoice.Get())
+	}
+	if st.MiniCPMEndpoint != nil {
+		cfg.Provider.MiniCPMEndpoint = strings.TrimSpace(st.MiniCPMEndpoint.Get())
+	}
+	if st.MiniCPMModel != nil {
+		cfg.Provider.MiniCPMModel = strings.TrimSpace(st.MiniCPMModel.Get())
 	}
 	if st.CustomProtocol != nil {
 		cfg.Provider.CustomProtocol = config.CustomProtocol(strings.TrimSpace(st.CustomProtocol.Get()))

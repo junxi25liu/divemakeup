@@ -757,6 +757,8 @@ func (st *SettingsState) ActiveSecretKey() config.SecretKey {
 		return config.SecretKeyOpenAIAPIKey
 	case config.ProviderDoubao:
 		return config.SecretKeyDoubaoAPIKey
+	case config.ProviderMiniCPM:
+		return config.SecretKeyMiniCPMAPIKey
 	case config.ProviderCustom:
 		return config.SecretKeyCustomAPIKey
 	default:
@@ -866,6 +868,13 @@ func activeAIPlatformDisplay(state *SettingsState, lang Language, c Copy) (title
 		return joinPlatformModel(c.ProviderOpenAIName, state.OpenAIModel.Get()), configured
 	case string(config.ProviderDoubao):
 		return joinPlatformModel(v070PlatformLabel(config.PlatformDoubao, lang), state.DoubaoModel.Get()), configured
+	case string(config.ProviderMiniCPM):
+		ep := strings.TrimSpace(signalStr(state.MiniCPMEndpoint))
+		model := strings.TrimSpace(signalStr(state.MiniCPMModel))
+		if model == "" {
+			model = config.DefaultMiniCPMModel
+		}
+		return joinPlatformModel(v050Label(lang, "provider_minicpm_name"), model), configured || config.IsKeylessMiniCPMEndpoint(ep, state.allowLANPlaintextHTTP())
 	case string(config.ProviderCustom):
 		model := strings.TrimSpace(state.CustomModel.Get())
 		base := strings.TrimSpace(state.CustomBaseURL.Get())

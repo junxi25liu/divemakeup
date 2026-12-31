@@ -26,6 +26,7 @@ const (
 	SecretKeyGeminiAPIKey         SecretKey = "provider.gemini.api_key"
 	SecretKeyOpenAIAPIKey         SecretKey = "provider.openai.api_key"
 	SecretKeyDoubaoAPIKey         SecretKey = "provider.doubao.api_key"   // Strictly openspeech.bytedance.com (Doubao Voice) ONLY.
+	SecretKeyMiniCPMAPIKey        SecretKey = "provider.minicpm.api_key"  // Optional Bearer token for remote MiniCPM-o 5.5 semantic-v5 endpoints.
 	SecretKeyVolcArkAPIKey        SecretKey = "provider.volc_ark.api_key" // Strictly ark.cn-beijing.volces.com (Volcengine Ark) ONLY.
 	SecretKeyDeepSeekAPIKey       SecretKey = "provider.deepseek.api_key"
 	SecretKeyAnthropicAPIKey      SecretKey = "provider.anthropic.api_key"
@@ -62,6 +63,7 @@ func (k SecretKey) Valid() bool {
 		SecretKeyGeminiAPIKey,
 		SecretKeyOpenAIAPIKey,
 		SecretKeyDoubaoAPIKey,
+		SecretKeyMiniCPMAPIKey,
 		SecretKeyVolcArkAPIKey,
 		SecretKeyDeepSeekAPIKey,
 		SecretKeyAnthropicAPIKey,

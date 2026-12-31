@@ -175,7 +175,7 @@ func (c Config) validateV030Extensions() error {
 
 	// Fallback validation.
 	switch c.Fallback.FallbackProvider {
-	case "", ProviderMock, ProviderQwen, ProviderGemini, ProviderOpenAI, ProviderDoubao, ProviderCustom:
+	case "", ProviderMock, ProviderQwen, ProviderGemini, ProviderOpenAI, ProviderDoubao, ProviderMiniCPM, ProviderCustom:
 	default:
 		return fmt.Errorf("%w: unsupported fallback.fallback_provider %q", ErrInvalidConfig, c.Fallback.FallbackProvider)
 	}

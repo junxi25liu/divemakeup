@@ -140,6 +140,26 @@ var knownModelCatalog = []ModelCapabilityEntry{
 		RecommendedTier: "primary_realtime",
 		HarnessGuidance: "Alias for native Doubao-Seed-Realtime-1.0 (session.model 1.3.0.0) JSON V3 realtime adapter.",
 	},
+	{
+		ModelID:         DefaultMiniCPMModel,
+		Provider:        ProviderMiniCPM,
+		AudioInOut:      CapSupported,
+		ScreenVision:    CapSupported,
+		FunctionCalling: CapSupported,
+		TypedTextInput:  CapSupported,
+		RecommendedTier: "primary_realtime",
+		HarnessGuidance: "Native OpenBMB MiniCPM-o 5.5 semantic-v5 full-duplex omni adapter (local ws://127.0.0.1:8066/v1/realtime, direct /backend, or remote wss://).",
+	},
+	{
+		ModelID:         "MiniCPM-o-4.5",
+		Provider:        ProviderMiniCPM,
+		AudioInOut:      CapSupported,
+		ScreenVision:    CapSupported,
+		FunctionCalling: CapSupported,
+		TypedTextInput:  CapSupported,
+		RecommendedTier: "primary_realtime",
+		HarnessGuidance: "Compatible MiniCPM-o 4.5 omni realtime model via semantic-v5 gateway.",
+	},
 }
 
 // LookupModelCapability returns known capability metadata for modelID (case-insensitive).
@@ -206,6 +226,13 @@ func OpenAIRealtimePresets() []string {
 func DoubaoRealtimePresets() []string {
 	return []string{
 		"1.3.0.0",
+	}
+}
+
+func MiniCPMRealtimePresets() []string {
+	return []string{
+		"MiniCPM-o-5.5",
+		"MiniCPM-o-4.5",
 	}
 }
 

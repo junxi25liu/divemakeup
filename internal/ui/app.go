@@ -1401,7 +1401,9 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 	app.Onboarding.SyncLocalEndpointsFromConfig(initCfg.LocalLLM)
 	app.Onboarding.syncHelpModeFromConfig(initCfg.Execution)
 	providerReadyInit := initCfg.Provider.Active != config.ProviderMock &&
-		(keyConfigured || (initCfg.Provider.Active == config.ProviderCustom && config.IsKeylessLocalEndpoint(initCfg.Provider.CustomBaseURL, initCfg.Privacy.AllowLANPlaintextHTTP)))
+		(keyConfigured ||
+			(initCfg.Provider.Active == config.ProviderCustom && config.IsKeylessLocalEndpoint(initCfg.Provider.CustomBaseURL, initCfg.Privacy.AllowLANPlaintextHTTP)) ||
+			(initCfg.Provider.Active == config.ProviderMiniCPM && config.IsKeylessMiniCPMEndpoint(initCfg.Provider.MiniCPMEndpoint, initCfg.Privacy.AllowLANPlaintextHTTP)))
 	app.Onboarding.ProviderReady.Set(providerReadyInit)
 	app.Onboarding.TextOnlyMode.Set(!initCfg.Audio.MicEnabled)
 	app.Onboarding.ShortcutLabel.Set(formatShortcutDisplayLabel(initCfg.UI.EffectiveTogglePTTHotkey()))
@@ -1648,6 +1650,8 @@ func NewDesktopAppWithOptions(opts DesktopAppOptions) *DesktopApp {
 		ready := false
 		if cfg.Provider.Active != config.ProviderMock {
 			if cfg.Provider.Active == config.ProviderCustom && config.IsKeylessLocalEndpoint(cfg.Provider.CustomBaseURL, cfg.Privacy.AllowLANPlaintextHTTP) {
+				ready = true
+			} else if cfg.Provider.Active == config.ProviderMiniCPM && config.IsKeylessMiniCPMEndpoint(cfg.Provider.MiniCPMEndpoint, cfg.Privacy.AllowLANPlaintextHTTP) {
 				ready = true
 			} else if cfg.Provider.ActiveSecretKey() != "" {
 				if has, err := app.Core.HasPrimaryAPIKey(cfg.Provider); err == nil && has {

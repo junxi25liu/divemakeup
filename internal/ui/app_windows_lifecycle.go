@@ -2765,6 +2765,8 @@ func summarizeActiveProvider(cfg config.Config) string {
 		return "OpenAI · " + cfg.Provider.ActiveModel()
 	case config.ProviderDoubao:
 		return "Doubao · " + cfg.Provider.ActiveModel()
+	case config.ProviderMiniCPM:
+		return "MiniCPM-o · " + cfg.Provider.ActiveModel()
 	case config.ProviderCustom:
 		if config.IsKeylessLocalEndpoint(cfg.Provider.CustomBaseURL, cfg.Privacy.AllowLANPlaintextHTTP) {
 			return "Local · " + cfg.Provider.ActiveModel()
@@ -2780,6 +2782,9 @@ func isProviderReadyForConfig(cfg config.Config, hasActiveKey bool) bool {
 		return false
 	}
 	if cfg.Provider.Active == config.ProviderCustom && config.IsKeylessLocalEndpoint(cfg.Provider.CustomBaseURL, cfg.Privacy.AllowLANPlaintextHTTP) {
+		return true
+	}
+	if cfg.Provider.Active == config.ProviderMiniCPM && config.IsKeylessMiniCPMEndpoint(cfg.Provider.MiniCPMEndpoint, cfg.Privacy.AllowLANPlaintextHTTP) {
 		return true
 	}
 	return hasActiveKey
