@@ -270,3 +270,77 @@ func TestDuplexDelayedAnnotationUsesOriginalObservation(t *testing.T) {
 	}
 	p.wg.Wait()
 }
+
+func TestEmptyClockRequiresSilenceAndNoDesktopPixels(t *testing.T) {
+	silence := silenceFloat32Base64()
+	placeholder := VideoSlotPlaceholderJPEGBase64()
+	frame := base64.StdEncoding.EncodeToString(makeTestJPEG(t, 8, 8))
+	for _, tc := range []struct {
+		name   string
+		audio  string
+		frames []string
+		want   bool
+	}{
+		{"no-video", silence, nil, true},
+		{"placeholder", silence, []string{placeholder}, true},
+		{"desktop", silence, []string{frame}, false},
+		{"mixed", silence, []string{placeholder, frame}, false},
+		{"speech", "AQID", nil, false},
+		{"missing", "", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := framedUnit{AudioBase64: tc.audio, VideoFrames: tc.frames}
+			if u.isEmptyClock() != tc.want {
+				t.Fatal("incorrect interruption policy")
+			}
+		})
+	}
+}
+
+func TestDuplexInterruptPrecedesReplacementQuestion(t *testing.T) {
+	p, out, err := duplexSocket(t, `{"type":"session.created"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := p.CancelTurn(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SubmitTurn(ctx, realtime.TurnInput{Epoch: 2, TurnID: "next", Text: "next question"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"silence", "input.standalone_event", "silence"} {
+		select {
+		case got := <-out:
+			if got != want {
+				t.Fatalf("got %s before %s", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal("missing outbound message")
+		}
+	}
+}
+
+func TestCancelledQuestionDoesNotEscapeQueue(t *testing.T) {
+	p := isolatedDuplex(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- p.SubmitTurn(ctx, realtime.TurnInput{Epoch: 1, TurnID: "old", Text: "cancelled"}) }()
+	select {
+	case job := <-p.sendQueue:
+		if len(job.standalone) == 0 {
+			t.Fatal("missing queued question")
+		}
+		cancel()
+		if !errors.Is(<-done, context.Canceled) {
+			t.Fatal("missing cancellation")
+		}
+		if !errors.Is(p.executeSendJob(t.Context(), job), ErrEpochRevoked) {
+			t.Fatal("stale question not discarded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for question")
+	}
+}

@@ -94,6 +94,7 @@ type sendJob struct {
 	turn        *minicpmTurn
 	epoch       uint64
 	unit        framedUnit
+	standalone  []byte // typed input carried by the first unit, ordered after any pending interrupt
 	obs         *obsMeta
 	resultCh    chan error // optional synchronous completion signal for SubmitTurn
 	isInterrupt bool
@@ -652,6 +653,12 @@ func (p *Provider) executeSendJob(ctx context.Context, job sendJob) error {
 	}
 	p.mu.Unlock()
 
+	if len(job.standalone) > 0 {
+		if err := p.writeTurnFrame(ctx, job.standalone, job.turn, "", nil, false); err != nil {
+			p.clearInFlight(slot)
+			return err
+		}
+	}
 	if sendMeta {
 		meta := fmt.Sprintf("[Screen observation_id=%s", job.obs.obsID)
 		if job.obs.encodedWidth > 0 && job.obs.encodedHeight > 0 {
@@ -662,7 +669,7 @@ func (p *Provider) executeSendJob(ctx context.Context, job sendJob) error {
 		}
 		meta += "]"
 		if wire, err := buildStandaloneEventPayload(direct, p.nextEventID("obs"), meta); err == nil {
-			if err := p.writeTurnFrame(ctx, wire, job.turn, "", nil); err != nil {
+			if err := p.writeTurnFrame(ctx, wire, job.turn, "", nil, false); err != nil {
 				p.clearInFlight(slot)
 				return err
 			}
@@ -679,7 +686,7 @@ func (p *Provider) executeSendJob(ctx context.Context, job sendJob) error {
 	if job.isInterrupt {
 		return p.writeInterrupt(ctx, payload, job.epoch)
 	}
-	if err := p.writeTurnFrame(ctx, payload, job.turn, job.unit.InputID, job.obs); err != nil {
+	if err := p.writeTurnFrame(ctx, payload, job.turn, job.unit.InputID, job.obs, job.unit.isEmptyClock()); err != nil {
 		p.clearInFlight(slot)
 		return err
 	}
@@ -825,6 +832,9 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 	}
 
 	// 1. Optional observation metadata & typed text via standalone_event.
+	// Write this event on the same FIFO as force_listen. Otherwise a new
+	// question can arrive in the previous turn's interrupt frame.
+	var standalone []byte
 	trimmedText := strings.TrimSpace(in.Text)
 	if trimmedText != "" || (meta != nil && meta.obsID != "") {
 		msg := trimmedText
@@ -848,9 +858,7 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 			if err != nil {
 				return err
 			}
-			if err := p.writeTurnFrame(ctx, payload, t, "", nil); err != nil {
-				return err
-			}
+			standalone = payload
 		}
 	}
 
@@ -891,15 +899,17 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 		t.flushed = i == len(units)-1
 		resCh := make(chan error, 1)
 		if !p.enqueueSendJob(sendJob{
-			turn:     t,
-			epoch:    in.Epoch,
-			unit:     u,
-			obs:      meta,
-			resultCh: resCh,
+			turn:       t,
+			epoch:      in.Epoch,
+			unit:       u,
+			obs:        meta,
+			standalone: standalone,
+			resultCh:   resCh,
 		}, false) {
 			p.mu.Unlock()
 			return ErrUnitAckTimeout
 		}
+		standalone = nil
 		p.mu.Unlock()
 		select {
 		case err := <-resCh:
@@ -907,6 +917,13 @@ func (p *Provider) SubmitTurn(ctx context.Context, in realtime.TurnInput) error 
 				return err
 			}
 		case <-ctx.Done():
+			// A cancelled caller must not leave a typed event queued behind
+			// an interrupt, even when the connection itself remains live.
+			p.mu.Lock()
+			if p.activeTurn == t {
+				p.retireTurnLocked()
+			}
+			p.mu.Unlock()
 			return ctx.Err()
 		}
 	}
@@ -975,9 +992,16 @@ func (p *Provider) canSendLocked(t *minicpmTurn) bool {
 		!t.revoked && !t.completed && t.epoch > p.maxRevokedEpoch && !(p.muted && t.isDuplex)
 }
 
+// Only silence with no desktop pixels may finish an already-started write.
+// Real audio, images, typed events and metadata remain cancellable.
+func (u framedUnit) isEmptyClock() bool {
+	return u.AudioBase64 == silenceFloat32Base64() && (len(u.VideoFrames) == 0 ||
+		(len(u.VideoFrames) == 1 && u.VideoFrames[0] == VideoSlotPlaceholderJPEGBase64()))
+}
+
 // Serialize first, then check turn ownership immediately before writing. Do
 // not hold the state mutex over a potentially blocked network operation.
-func (p *Provider) writeTurnFrame(ctx context.Context, payload []byte, t *minicpmTurn, inputID string, obs *obsMeta) error {
+func (p *Provider) writeTurnFrame(ctx context.Context, payload []byte, t *minicpmTurn, inputID string, obs *obsMeta, emptyClock bool) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	p.mu.Lock()
@@ -990,7 +1014,12 @@ func (p *Provider) writeTurnFrame(ctx context.Context, payload []byte, t *minicp
 		t.lastSentObs = obs
 	}
 	wCtx, cancel := context.WithTimeout(ctx, p.opts.WriteTimeout)
-	p.cancelWrite = cancel
+	// Cancelling an active coder/websocket Write closes the connection. A
+	// synthetic clock may finish under its original deadline during barge-in.
+	// The ownership check above still drops every stale queued frame.
+	if !emptyClock {
+		p.cancelWrite = cancel
+	}
 	conn := p.conn
 	p.mu.Unlock()
 	err := conn.Write(wCtx, websocket.MessageText, payload)
