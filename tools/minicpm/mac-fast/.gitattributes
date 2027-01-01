@@ -1,0 +1,6 @@
+# Preserve upstream line endings and the literal space on empty diff context lines.
+*.patch -text whitespace=-blank-at-eol
+ATTRIBUTION.txt -text whitespace=cr-at-eol
+*.command text eol=lf
+*.py text eol=lf
+SHA256SUMS.txt text eol=lf

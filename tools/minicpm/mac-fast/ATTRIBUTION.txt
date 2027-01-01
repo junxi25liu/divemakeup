@@ -1,0 +1,22 @@
+MiniCPM-o 5.5 Q8_0 companion modules
+====================================
+These files are Q8_0 quantisations of the non-LLM MiniCPM-o 5.5 companion
+modules (vision, audio, TTS, projector, Token2Wav) derived from the official
+F16 companions in this repository:
+  vision/MiniCPM-o-5_5-vision-F16.gguf
+  audio/MiniCPM-o-5_5-audio-F16.gguf
+  tts/MiniCPM-o-5_5-tts-F16.gguf
+  tts/MiniCPM-o-5_5-projector-F16.gguf
+  token2wav-gguf/{encoder,flow_matching,flow_extra,causal_hift,prompt_cache}.gguf
+The official F16 companions mirror openbmb/MiniCPM-o-5_5-gguf revision
+002d2dcc2976b2a8619b6ee9d8fd6e9898a9557b. MiniCPM-o 5.5 is by OpenBMB
+(https://huggingface.co/openbmb/MiniCPM-o-5_5).
+The MiniCPM-o 5.5 model weights and code are released under the Apache
+License 2.0; see LICENSE in this folder and the repository root. This Q8_0
+set is an independent release and is unaffiliated with OpenBMB.
+
+Layout: the engine discovers companion directories by the fixed names vision,
+audio, tts and token2wav-gguf next to the LLM passed via -m. Token2Wav inner
+filenames are fixed; causal_hift.gguf and prompt_cache.gguf are unchanged F32
+copies. Quantised weights: vision 143 tensors, audio 146, TTS 141, projector 2,
+Token2Wav flow_matching 116 + encoder 72 + flow_extra 1.

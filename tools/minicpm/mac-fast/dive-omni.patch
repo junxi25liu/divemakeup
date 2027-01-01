@@ -1,0 +1,604 @@
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -5999,6 +5999,8 @@
+ };
+ 
+ struct DuplexPrefillPacket {
++    bool repeated_frame = false;
++    bool silence_clock = false;
+     bool                            failed = false;
+     std::vector<std::vector<float>> vision_embed;  // [0]=overview, [1..]=slices
+     std::vector<std::pair<int, int>> vision_grid;  // token grid (rows, cols) per tile
+@@ -6031,7 +6033,61 @@
+     bool read_row(int32_t id, std::vector<float> & out);
+ };
+ 
++// One entry, owned by the encoder. The quiesced session clears it before reuse.
++// Never reuse an audio feature, a filename, or a decoded image by pointer identity.
++struct DiveFrameCache {
++    using Clock = std::chrono::steady_clock;
++    using Grid = std::vector<std::pair<int,int>>;
++    using Features = std::vector<std::vector<float>>;
++    using Bytes = std::vector<uint8_t>;
++    static constexpr size_t max_bytes = 8u << 20;
++    Bytes jpeg;
++    Features features;
++    Grid grid;
++    int slices = -1;
++    int index = -1;
++    uint64_t generation = 0;
++    Clock::time_point expires{};
++
++    void reset() { *this = DiveFrameCache{}; }
++
++    bool reuse(const Bytes & image, int split, int frame, uint64_t gen,
++               Features & output, Grid & shape) {
++        if (features.empty() || frame <= index || gen != generation ||
++            split != slices || Clock::now() >= expires || image != jpeg) {
++            reset();
++            return false;
++        }
++        output = features;
++        shape = grid;
++        index = frame;
++        expires = Clock::now() + std::chrono::seconds(15);
++        return true;
++    }
++
++    void remember(const Bytes & image, int split, int frame, uint64_t gen,
++                  const Features & output, const Grid & shape) {
++        reset();
++        if (image.empty() || image.size() > max_bytes || output.empty()) return;
++        size_t remaining = (16u << 20) / sizeof(float);
++        for (const auto & chunk : output) {
++            if (chunk.size() > remaining) return;
++            remaining -= chunk.size();
++        }
++        jpeg = image;
++        features = output;
++        grid = shape;
++        slices = split;
++        index = frame;
++        generation = gen;
++        expires = Clock::now() + std::chrono::seconds(15);
++    }
++};
++
+ struct DuplexPipeline {
++    DiveFrameCache frame_cache;
++    int last_visual_frame = -1;
++    int last_visual_slide = -1;
+     // ---------- control ----------
+     std::atomic<bool> running{false};
+ 
+@@ -7503,7 +7559,82 @@
+     print_with_timestamp("omni_prepare_for_reuse: inference threads stopped and queues cleared\n");
+ }
+ 
++// A single bounded, in-process entry. No user turns, K/V from media or
++// conversation history are ever captured. The owning context must still be live.
++static bool dive_enabled(const char * key) {
++    const char * value = std::getenv(key);
++    return value && std::strcmp(value,"1") == 0;
++}
++struct DivePrefix {
++    omni_context * owner = nullptr;
++    llama_context * llm = nullptr;
++    std::vector<std::string> segments;
++    std::vector<int32_t> history;
++    std::vector<uint8_t> state;
++    std::chrono::steady_clock::time_point expiry;
++};
++static std::mutex dive_prefix_lock;
++static DivePrefix dive_prefix;
++
++static std::vector<std::string> dive_prefix_key(omni_context * c) {
++    if (!dive_enabled("DIVE_PREFIX_CACHE") || c->version != omni::OmniVersion::O5 ||
++        c->n_past || !c->fc_history.empty() || c->fc_system_segments.empty() ||
++        c->fc_system_segments.size() > 16) return {};
++    size_t bytes = c->fc_system_tools_block.size();
++    if (bytes > 65536) return {};
++    std::vector<std::string> key{c->fc_system_tools_block};
++    for (const auto & segment : c->fc_system_segments) {
++        if (segment.audio || segment.text.size() > 65536 - bytes) return {};
++        bytes += segment.text.size();
++        key.push_back(segment.text);
++    }
++    return key;
++}
++static bool dive_restore_prefix(omni_context * c, const std::vector<std::string> & key) {
++    std::lock_guard<std::mutex> guard(dive_prefix_lock);
++    auto & snap = dive_prefix;
++    if (snap.owner != c || snap.llm != c->ctx_llama) return false;
++    if (key.empty() || key != snap.segments || std::chrono::steady_clock::now() >= snap.expiry) {
++        snap = {};
++        return false;
++    }
++    auto mem = llama_get_memory(c->ctx_llama);
++    if (!mem || llama_memory_seq_pos_max(mem, 0) >= 0) return false;
++    const int n = int(snap.history.size());
++    if (llama_state_seq_set_data(c->ctx_llama, snap.state.data(), snap.state.size(), 0) != snap.state.size()
++        || llama_memory_seq_pos_max(mem, 0) != n-1) {
++        llama_memory_clear(mem, true);
++        snap = {};
++        LOG_WRN("Dive: invalid prefix state, rebuilding from text\n");
++        return false;
++    }
++    c->n_past = n;
++    c->fc_history = snap.history;
++    print_with_timestamp("Dive: prefix restored tokens=%d bytes=%zu\n", n, snap.state.size());
++    return true;
++}
++static void dive_store_prefix(omni_context * c, std::vector<std::string> key) {
++    if (key.empty() || c->n_past < 2 || size_t(c->n_past) != c->fc_history.size()) return;
++    const auto size = llama_state_seq_get_size(c->ctx_llama, 0);
++    if (!size || size > (256u << 20)) return;
++    DivePrefix snap;
++    snap.owner = c;
++    snap.llm = c->ctx_llama;
++    snap.history = c->fc_history;
++    snap.segments = std::move(key);
++    snap.state.resize(size);
++    if (llama_state_seq_get_data(c->ctx_llama, snap.state.data(), size, 0) != size) return;
++    snap.expiry = std::chrono::steady_clock::now() + std::chrono::minutes(15);
++    std::lock_guard<std::mutex> guard(dive_prefix_lock);
++    dive_prefix = std::move(snap);
++    print_with_timestamp("Dive: prefix stored tokens=%d bytes=%zu\n",c->n_past,size);
++}
++
+ void omni_free(struct omni_context * ctx_omni) {
++    {
++        std::lock_guard<std::mutex> guard(dive_prefix_lock);
++        if (dive_prefix.owner == ctx_omni) dive_prefix = {};
++    }
+ 
+     if (ctx_omni->duplex_session) {
+         omni_duplex_session_end(ctx_omni);
+@@ -9038,6 +9169,14 @@
+             }
+         } else {
+             ok = false;
++        }
++        if (ctx_omni->break_event.load() || generation != ctx_omni->tts_thread_info->audio_generation.load()) {
++            reset_talker();
++            first_pending = -1;
++            pop_item();
++            done();
++            ++unit_idx;
++            continue;
+         }
+         if (!ok) {
+             LOG_ERR("TTS O5 duplex: failed to voice unit %d\n", unit_idx);
+@@ -11570,7 +11709,7 @@
+     int round = -1;
+     bool new_turn = false;
+     std::vector<float> unit_pcm;
+-    bool pcm_sent = false;
++    size_t pcm_sent = 0;
+     int wav_index = 0;
+     while (ctx->t2w_thread_running) {
+         std::unique_ptr<T2WOut> event;
+@@ -11595,7 +11734,7 @@
+                     break;
+                 }
+                 unit_pcm.clear();
+-                pcm_sent = false;
++                pcm_sent = 0;
+                 new_turn = false;
+                 lock.lock();
+                 ctx->break_event.store(false);
+@@ -11618,7 +11757,7 @@
+                 ctx->duplex_unit_cb(event->round_idx, {}, true);
+             }
+             unit_pcm.clear();
+-            pcm_sent = false;
++            pcm_sent = 0;
+             new_turn = false;
+             continue;
+         }
+@@ -11630,7 +11769,7 @@
+                 break;
+             }
+             unit_pcm.clear();
+-            pcm_sent = false;
++            pcm_sent = 0;
+             new_turn = false;
+         }
+         if (!ctx->duplex_mode && event->round_idx != round) {
+@@ -11658,7 +11797,7 @@
+             if (ctx->duplex_unit_cb) ctx->duplex_unit_cb(-1, {}, false);
+             session.abort_turn();
+             unit_pcm.clear();
+-            pcm_sent = false;
++            pcm_sent = 0;
+         } else if (!ctx->break_event.load()) {
+             unit_pcm.insert(unit_pcm.end(), pcm.begin(), pcm.end());
+             bool boundary = !ctx->duplex_mode || event->is_chunk_end || event->is_final;
+@@ -11670,11 +11809,12 @@
+                 return s && std::strcmp(s, "1") == 0;
+             }();
+             if (!boundary && !pcm_sent && event->flush_mode == 2 && eager_pcm &&
+-                !ctx->fc_mode && !ctx->duplex_unit_cb &&
++                (!ctx->fc_mode || dive_enabled("DIVE_EARLY_FC")) && !ctx->duplex_unit_cb &&
++                !ctx->break_event.load() && !ctx->session_stop_event.load() &&
+                 ctx->audio_output_cb && unit_pcm.size() == 24000) {
+                 ctx->audio_output_unit_index.store(event->unit_index);
+                 ctx->audio_output_cb(unit_pcm.data(), unit_pcm.size(), 24000, false);
+-                pcm_sent = true; // retain PCM for the ordinary per-unit WAV
++                pcm_sent = unit_pcm.size(); // retain PCM for the ordinary per-unit WAV
+                 print_with_timestamp("[speech] early PCM unit=%d\n", event->unit_index);
+             }
+             if (boundary) {
+@@ -11683,7 +11823,8 @@
+                 }
+                 if (ctx->duplex_unit_cb) {
+                     ctx->duplex_unit_cb(event->round_idx, unit_pcm, event->is_final);
+-                } else if (!pcm_sent && ctx->audio_output_cb && (!unit_pcm.empty() || event->is_final) && !ctx->break_event.load()) {
++                } else if (ctx->audio_output_cb && (unit_pcm.size() > pcm_sent || event->is_final) &&
++                           !ctx->break_event.load() && !ctx->session_stop_event.load()) {
+                     if (std::getenv("OMNI_SPEECH_BENCH")) {
+                         uint64_t h = 14695981039346656037ULL;
+                         size_t first = 0;
+@@ -11697,8 +11838,9 @@
+                     }
+                     ctx->audio_retry_start = event->retry_start;
+                     ctx->audio_output_unit_index.store(event->unit_index);
+-                    ctx->audio_output_cb(unit_pcm.empty() ? nullptr : unit_pcm.data(), unit_pcm.size(), 24000,
+-                                         event->is_final);
++                    const size_t remaining = unit_pcm.size() - std::min(pcm_sent, unit_pcm.size());
++                    ctx->audio_output_cb(remaining ? unit_pcm.data() + pcm_sent : nullptr,
++                                         int(remaining), 24000, event->is_final);
+                     ctx->audio_retry_start = false;
+                 }
+                 std::string dir = ctx->base_output_dir;
+@@ -11717,7 +11859,7 @@
+                     }
+                 }
+                 unit_pcm.clear();
+-                pcm_sent = false;
++                pcm_sent = 0;
+                 if (!ctx->duplex_mode && event->is_final && cross_platform_mkdir_p(dir)) {
+                     write_generation_done_flag(dir, wav_index > 0 ? std::max(0, round) * 1000 + wav_index - 1 : 0);
+                 }
+@@ -12163,15 +12305,24 @@
+     DuplexPipeline * dup = ctx_omni->duplex;
+     const int hidden_size = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
+ 
++    auto & cache = dup->frame_cache;
++    const char * setting = std::getenv("DIVE_FRAME_CACHE");
++    const bool cache_on = setting && std::string(setting) == "1" &&
++                          ctx_omni->version == omni::OmniVersion::O5;
+     while (dup->running.load()) {
+         std::unique_ptr<DuplexEncodeReq> req;
+         {
+             std::unique_lock<std::mutex> lk(dup->encoder_mtx);
+-            dup->encoder_cv.wait(lk, [&]{
++            const auto ready = [&] {
+                 return !dup->encoder_queue.empty() || !dup->running.load();
+-            });
++            };
++            if (!cache.jpeg.empty() && !dup->encoder_cv.wait_until(lk, cache.expires, ready)) {
++                cache.reset();
++            }
++            dup->encoder_cv.wait(lk, ready);
+             if (!dup->running.load()) break;
+             if (ctx_omni->session_stop_event.load()) {
++                cache.reset();
+                 dup->in_flight_prefill.fetch_sub((int) dup->encoder_queue.size());
+                 dup->encoder_queue = {};
+                 lk.unlock();
+@@ -12266,20 +12417,45 @@
+         bool vision_failed = false;
+         bool audio_failed  = false;
+ 
++        if (!has_img) cache.reset();
+         auto vpm_task = [&]() -> double {
+             if (!has_img) return 0.0;
+             auto t0 = std::chrono::high_resolution_clock::now();
+-            if (!omni_image_embed_make_chunks_ex(
++            DiveFrameCache::Bytes file_bytes;
++            const auto * encoded = req->image_bytes.get();
++            if (cache_on && !req->decoded_image && !encoded && !req->img_fname.empty()) {
++                // Decode the bytes we compared, even when the file path is reused.
++                std::ifstream in(req->img_fname, std::ios::binary | std::ios::ate);
++                const std::streamoff size = in.tellg();
++                if (size > 0 && size <= std::streamoff(DiveFrameCache::max_bytes)) {
++                    file_bytes.resize(size_t(size));
++                    in.seekg(0);
++                    if (in.read(reinterpret_cast<char *>(file_bytes.data()), size)) encoded = &file_bytes;
++                }
++            }
++            const bool eligible = cache_on && !req->decoded_image && encoded && !encoded->empty() &&
++                                  encoded->size() <= DiveFrameCache::max_bytes;
++            const uint64_t gen = ctx_omni->tts_thread_info
++                               ? ctx_omni->tts_thread_info->audio_generation.load() : 0;
++            if (!eligible) cache.reset();
++            if (eligible && cache.reuse(*encoded, effective_slices, req->index, gen,
++                                        packet->vision_embed, packet->vision_grid)) {
++                packet->repeated_frame = true;
++                print_with_timestamp("Dive: repeated frame cached index=%d\n", req->index);
++            } else if (!omni_image_embed_make_chunks_ex(
+                     ctx_omni->ctx_vision,
+                     params->cpuparams.n_threads,
+                     req->img_fname,
+                     packet->vision_embed,
+-                    &packet->vision_grid, req->image_bytes.get(), req->decoded_image.get()) ||
++                    &packet->vision_grid, encoded, req->decoded_image.get()) ||
+                 packet->vision_embed.empty()) {
+                 LOG_ERR("Duplex encoder: vision encode failed for %s\n",
+                         req->img_fname.empty() ? "<in-memory>" : req->img_fname.c_str());
+                 packet->vision_embed.clear();
+                 vision_failed = true;
++            } else if (eligible && !ctx_omni->session_stop_event.load()) {
++                cache.remember(*encoded, effective_slices, req->index, gen,
++                               packet->vision_embed, packet->vision_grid);
+             }
+             auto t1 = std::chrono::high_resolution_clock::now();
+             return std::chrono::duration<double, std::milli>(t1 - t0).count();
+@@ -12293,10 +12469,14 @@
+                 std::vector<float>   pcm;
+                 int n = -1;
+                 if (req->pcm && !req->pcm->empty()) {
++                    packet->silence_clock = req->pcm->size() == 16000 &&
++                        std::all_of(req->pcm->begin(), req->pcm->end(), [](float x){return x == 0.0f;});
+                     n = audition_stream_encode(ctx_omni->ctx_audio, params->cpuparams.n_threads,
+                                                req->pcm->data(), req->pcm->size(), packet->audio_embed);
+                 } else if (audition_read_binary_file(req->aud_fname.c_str(), &bytes) &&
+                            audition_decode_audio(bytes.data(), bytes.size(), pcm)) {
++                    packet->silence_clock = pcm.size() == 16000 &&
++                        std::all_of(pcm.begin(), pcm.end(), [](float x){return x == 0.0f;});
+                     n = audition_stream_encode(ctx_omni->ctx_audio, params->cpuparams.n_threads,
+                                                pcm.data(), pcm.size(), packet->audio_embed);
+                     if (std::getenv("OMNI_FC_TRACE")) {
+@@ -12353,6 +12533,7 @@
+         // Streaming audio can legitimately return 0 tokens on short offline chunks
+         // (e.g. test-duplex), while realtime duplex_unit_cb sessions require every
+         // audio unit to produce embeddings.
++        if (audio_failed || vision_failed || ctx_omni->session_stop_event.load()) cache.reset();
+         packet->failed = audio_failed || vision_failed ||
+                          (ctx_omni->duplex_unit_cb && has_aud && packet->audio_embed.empty());
+         if (ctx_omni->version == omni::OmniVersion::O5 && has_img) {
+@@ -12658,6 +12839,19 @@
+         ? (int)(packet->audio_embed.size() / hidden_size) : 0;
+     bool has_audio  = (n_audio_tokens > 0);
+     bool has_vision = !packet->vision_embed.empty();
++    // A repeated silence clock can rely on the last full frame in context.
++    // Never drop new input events, speech, a changed frame, or two frames in succession.
++    if (has_vision && packet->repeated_frame && packet->silence_clock && has_audio &&
++        fc_in && fc_in->encoded.empty() && fc_in->error.empty() &&
++        ctx_omni->live_user_text.empty() && !ctx_omni->force_listen_next.load() && !ctx_omni->break_event.load() &&
++        packet->index > 1 && packet->index - 1 == dup->last_visual_frame &&
++        ctx_omni->sliding_event_count == dup->last_visual_slide &&
++        ctx_omni->n_past + 1024 < int(llama_n_ctx(ctx_omni->ctx_llama)) &&
++        dive_enabled("DIVE_STATIC_TOKENS")) {
++        has_vision = false;
++        print_with_timestamp("Dive: static clock index=%d reused=%zu\n",packet->index,
++                             packet->vision_embed.front().size()/hidden_size);
++    }
+ 
+     if (ctx_omni->sliding_window_config.mode != "off") {
+         sliding_window_register_unit_start(ctx_omni);
+@@ -12882,6 +13076,8 @@
+             ctx_omni->duplex_unit_positions.push_back(unit_start_pos);
+         }
+     }
++    dup->last_visual_frame = has_vision ? packet->index : -1;
++    dup->last_visual_slide = ctx_omni->sliding_event_count;
+     ctx_omni->duplex_spoken_slot_open = slot && ctx_omni->live_user_text.empty();
+ 
+     if (ctx_omni->fc_mode) {
+@@ -13347,6 +13543,7 @@
+     const uint64_t audio_generation =
+         ctx_omni->tts_thread_info ? ctx_omni->tts_thread_info->audio_generation.load() : 0;
+     const int max_new = std::max(2, ctx_omni->max_new_speak_tokens_per_chunk);
++    const bool interrupted = ctx_omni->force_listen_next.exchange(false);
+     const bool want_audio = ctx_omni->use_tts && ctx_omni->fc_generate_audio;
+ 
+     std::vector<llama_token> tts_ids;
+@@ -13369,7 +13566,19 @@
+         if (!ctx_omni->fc_protocol_error.empty()) return false;
+ 
+         llama_token id = -1;
+-        if (!fc_next_token(ctx_omni, params, id, "ai_spoken_slot")) {
++        if (interrupted) {
++            // A live spoken turn only admits Speak at step zero. Close it
++            // with Speak + TurnEos, without generating a single spoken word.
++            using S = omni::fc::Sym;
++            if (!fc_sync_history(ctx_omni)) return false;
++            const auto options = ctx_omni->fc_fsm->options();
++            const auto next = j ? S::SpokenTurnEos :
++                              (options.model_has(S::Listen) ? S::Listen : S::Speak);
++            if (!options.model_has(next)) return false;
++            id = omni::fc::token_id(ctx_omni->fc_token_ids, next);
++            if (id < 0) return false;
++            ctx_omni->duplex_generated_tokens.push_back(id);
++        } else if (!fc_next_token(ctx_omni, params, id, "ai_spoken_slot")) {
+             return false;
+         }
+         sampled.push_back(id);
+@@ -13385,7 +13594,7 @@
+ 
+         // HF collects: (is_speaking and not is_special) or tts_pad or turn_eos.
+         const bool collect =
+-            want_audio && ((is_speaking && symbol == omni::fc::Sym::Ordinary) ||
++            want_audio && !interrupted && ((is_speaking && symbol == omni::fc::Sym::Ordinary) ||
+                            symbol == omni::fc::Sym::TtsPad ||
+                            symbol == omni::fc::Sym::SpokenTurnEos);
+         if (collect) {
+@@ -13449,6 +13658,12 @@
+         ctx_omni->current_turn_ended = true;
+     } else if (is_speaking) {
+         ctx_omni->current_turn_ended = false;
++    }
++    if (interrupted) {
++        print_with_timestamp("Dive: FC interruption consumed unit=%d\n",ctx_omni->fc_unit_index);
++        is_listen = true;
++        is_speaking = false;
++        ctx_omni->current_turn_ended = true;
+     }
+     ctx_omni->fc_unit_speaking = is_speaking || pad;
+ 
+@@ -14866,80 +15081,85 @@
+                 }
+             };
+ 
+-            feed_sym(omni::fc::Sym::ImStart);
+-            std::vector<int32_t> text_run;
+-            auto flush_text_run = [&]() -> bool {
+-                if (text_run.empty()) {
++            auto prefix_key = aud_fname.empty() ? dive_prefix_key(ctx_omni) : std::vector<std::string>{};
++            if (!dive_restore_prefix(ctx_omni, prefix_key)) {
++                feed_sym(omni::fc::Sym::ImStart);
++                std::vector<int32_t> text_run;
++                auto flush_text_run = [&]() -> bool {
++                    if (text_run.empty()) {
++                        return true;
++                    }
++                    if (std::getenv("OMNI_FC_TRACE")) {
++                        fprintf(stderr, "[fc-sys] flush %zu tokens (n_batch=%d)\n",
++                                text_run.size(), ctx_omni->params->n_batch);
++                        fflush(stderr);
++                    }
++                    std::vector<llama_token> toks(text_run.begin(), text_run.end());
++                    if (!eval_tokens(ctx_omni, ctx_omni->params, toks, ctx_omni->params->n_batch,
++                                     &ctx_omni->n_past)) {
++                        LOG_ERR("O5 FC: eval_tokens failed for %zu text tokens\n", text_run.size());
++                        return false;
++                    }
++                    ctx_omni->fc_history.insert(ctx_omni->fc_history.end(),
++                                               text_run.begin(), text_run.end());
++                    text_run.clear();
+                     return true;
+-                }
+-                if (std::getenv("OMNI_FC_TRACE")) {
+-                    fprintf(stderr, "[fc-sys] flush %zu tokens (n_batch=%d)\n",
+-                            text_run.size(), ctx_omni->params->n_batch);
+-                    fflush(stderr);
+-                }
+-                std::vector<llama_token> toks(text_run.begin(), text_run.end());
+-                if (!eval_tokens(ctx_omni, ctx_omni->params, toks, ctx_omni->params->n_batch,
+-                                 &ctx_omni->n_past)) {
+-                    LOG_ERR("O5 FC: eval_tokens failed for %zu text tokens\n", text_run.size());
+-                    return false;
+-                }
+-                ctx_omni->fc_history.insert(ctx_omni->fc_history.end(),
+-                                           text_run.begin(), text_run.end());
+-                text_run.clear();
+-                return true;
+-            };
+-            auto append_text = [&](const std::string & text) -> bool {
+-                std::vector<int32_t> ids;
+-                std::string error;
+-                const omni::fc::FcTokenizeFn tokenize = [ctx_omni](const std::string & piece,
+-                                                                   std::vector<int32_t> & out) {
+-                    return fc_tokenize_ordinary(ctx_omni, piece, out);
+                 };
+-                if (!omni::fc::fc_encode_ordinary_text(ctx_omni->fc_token_ids, tokenize, text,
+-                                                       ids, error)) {
+-                    LOG_ERR("O5 FC: failed to encode ordinary text: %s\n", error.c_str());
+-                    return false;
+-                }
+-                text_run.insert(text_run.end(), ids.begin(), ids.end());
+-                if (text_run.size() >= 1024) {
+-                    return flush_text_run();
+-                }
+-                return true;
+-            };
+-            if (ok) {
+-                ok = append_text("system\n");
+-            }
+-            for (const auto & segment : ctx_omni->fc_system_segments) {
+-                if (!ok) break;
+-                if (!segment.audio) {
+-                    ok = append_text(segment.text);
+-                    continue;
++                auto append_text = [&](const std::string & text) -> bool {
++                    std::vector<int32_t> ids;
++                    std::string error;
++                    const omni::fc::FcTokenizeFn tokenize = [ctx_omni](const std::string & piece,
++                                                                       std::vector<int32_t> & out) {
++                        return fc_tokenize_ordinary(ctx_omni, piece, out);
++                    };
++                    if (!omni::fc::fc_encode_ordinary_text(ctx_omni->fc_token_ids, tokenize, text,
++                                                           ids, error)) {
++                        LOG_ERR("O5 FC: failed to encode ordinary text: %s\n", error.c_str());
++                        return false;
++                    }
++                    text_run.insert(text_run.end(), ids.begin(), ids.end());
++                    if (text_run.size() >= 1024) {
++                        return flush_text_run();
++                    }
++                    return true;
++                };
++                if (ok) {
++                    ok = append_text("system\n");
++                }
++                for (const auto & segment : ctx_omni->fc_system_segments) {
++                    if (!ok) break;
++                    if (!segment.audio) {
++                        ok = append_text(segment.text);
++                        continue;
++                    }
++                    ok = ok && flush_text_run();
++                    feed_sym(omni::fc::Sym::AudioStart);
++                    std::vector<uint8_t> bytes;
++                    std::vector<float>   pcm, embed;
++                    int n_audio = -1;
++                    if (audition_read_binary_file(segment.audio_path.c_str(), &bytes) &&
++                        audition_decode_audio(bytes.data(), bytes.size(), pcm)) {
++                        n_audio = audition_offline_encode_chunked(
++                            ctx_omni->ctx_audio, ctx_omni->params->cpuparams.n_threads,
++                            pcm.data(), pcm.size(), embed);
++                    }
++                    if (n_audio > 0) {
++                        prefill_with_emb(ctx_omni, ctx_omni->params, embed.data(), n_audio,
++                                         ctx_omni->params->n_batch, &ctx_omni->n_past);
++                    } else {
++                        LOG_ERR("O5 FC: failed to encode system audio segment %s\n",
++                                segment.audio_path.c_str());
++                        ok = false;
++                    }
++                    feed_sym(omni::fc::Sym::AudioEnd);
+                 }
+                 ok = ok && flush_text_run();
+-                feed_sym(omni::fc::Sym::AudioStart);
+-                std::vector<uint8_t> bytes;
+-                std::vector<float>   pcm, embed;
+-                int n_audio = -1;
+-                if (audition_read_binary_file(segment.audio_path.c_str(), &bytes) &&
+-                    audition_decode_audio(bytes.data(), bytes.size(), pcm)) {
+-                    n_audio = audition_offline_encode_chunked(
+-                        ctx_omni->ctx_audio, ctx_omni->params->cpuparams.n_threads,
+-                        pcm.data(), pcm.size(), embed);
+-                }
+-                if (n_audio > 0) {
+-                    prefill_with_emb(ctx_omni, ctx_omni->params, embed.data(), n_audio,
+-                                     ctx_omni->params->n_batch, &ctx_omni->n_past);
+-                } else {
+-                    LOG_ERR("O5 FC: failed to encode system audio segment %s\n",
+-                            segment.audio_path.c_str());
+-                    ok = false;
+-                }
+-                feed_sym(omni::fc::Sym::AudioEnd);
+-            }
+-            ok = ok && flush_text_run();
+-            if (ok && !ctx_omni->fc_system_tools_block.empty()) {
+-                ok = append_text(ctx_omni->fc_system_tools_block) && flush_text_run();
+-            }
++                if (ok && !ctx_omni->fc_system_tools_block.empty()) {
++                    ok = append_text(ctx_omni->fc_system_tools_block) && flush_text_run();
++                }
++                if (ok) dive_store_prefix(ctx_omni, std::move(prefix_key));
++            }
++            // Evaluate the closing token normally to refresh logits and resync the FC grammar.
+             feed_sym(omni::fc::Sym::ImEnd);
+ 
+             audition_stream_reset(ctx_omni->ctx_audio);
+@@ -16159,6 +16379,7 @@
+         dup->encoder_cv.wait(lock, [&] {
+             return !dup->running.load() || (!dup->encoder_busy && dup->encoder_queue.empty());
+         });
++        if (!dup->encoder_busy) dup->frame_cache.reset();
+     }
+     {
+         std::unique_lock<std::mutex> lock(dup->llm_mtx);

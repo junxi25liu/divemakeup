@@ -1,0 +1,162 @@
+--- a/tools/server/ws_handler.cpp
++++ b/tools/server/ws_handler.cpp
+@@ -2,6 +2,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <climits>
++#include <cstring>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <deque>
+@@ -1136,6 +1137,23 @@
+     bool overflow = false;
+     bool closed = false;
+ 
++    // Dive Makeup retires a turn at turn_eos. The LLM produces this
++    // before it even queues the final TTS task. Keep the producer threads
++    // non-blocking and preserve the existing queue byte limit.
++    bool wait_for_audio = false;
++    int last_final_audio = -1;
++    std::atomic<int> cancel_through{-1};
++    void cancel_audio(int through) {
++        std::lock_guard<std::mutex> lock(mtx);
++        cancel_through.store(through);
++        last_final_audio = std::max(last_final_audio, through);
++        cv.notify_all();
++    }
++    static int terminal_unit(const json & ev) {
++        return ev.value("type", "") == "response.spoken.end" &&
++               ev.value("reason", "") == "turn_eos" ? ev.value("unit_index", -1) : -1;
++    }
++
+     explicit FcOutboundQueue(size_t max) : max_bytes(max) {}
+ 
+     static size_t max_bytes_from_env() {
+@@ -1178,7 +1196,16 @@
+         if (out.bytes + ev_bytes > out.max_bytes) {
+             out.overflow = true;
+         } else {
+-            out.q.push_back(std::move(ev));
++            auto pos = out.q.end();
++            if (out.wait_for_audio && ev.contains("audio")) {
++                const int unit = ev.value("unit_index", -1);
++                if (unit >= 0) {
++                    pos = std::find_if(out.q.begin(), out.q.end(), [unit](const json & msg) {
++                        return FcOutboundQueue::terminal_unit(msg) >= unit;
++                    });
++                }
++            }
++            out.q.insert(pos, std::move(ev));
+             out.bytes += ev_bytes;
+         }
+     }
+@@ -1305,8 +1332,23 @@
+                 if (out->overflow) {
+                     overflow = true;
+                 } else {
+-                    ready.swap(out->q);
+-                    out->bytes = 0;
++                    while (!out->q.empty()) {
++                        const int end = FcOutboundQueue::terminal_unit(out->q.front());
++                        if (out->wait_for_audio && end > out->last_final_audio) {
++                            if (!ready.empty()) break;
++                            // Abort and failed synthesis may skip the PCM callback.
++                            // Bound the wait and keep stop/overflow responsive.
++                            if (out->cv.wait_for(lk, std::chrono::seconds(5), [&] {
++                                return !running.load() || out->closed || out->overflow ||
++                                       out->last_final_audio >= end ||
++                                       FcOutboundQueue::terminal_unit(out->q.front()) != end;
++                            })) break;
++                            LOG_WRN("FC: final PCM timed out for unit %d\n", end);
++                        }
++                        out->bytes -= out->q.front().dump().size();
++                        ready.push_back(std::move(out->q.front()));
++                        out->q.pop_front();
++                    }
+                 }
+             }
+             if (overflow) {
+@@ -1317,6 +1359,9 @@
+             for (auto & ev : ready) {
+                 if (!running.load() || sender->terminated.load()) {
+                     return;
++                }
++                if (ev.contains("audio") && ev.value("unit_index", INT_MAX) <= out->cancel_through.load()) {
++                    continue;
+                 }
+                 ev["send_ts"] = fc_server_ts();
+                 if (!sender->send(ev)) {
+@@ -1849,6 +1894,17 @@
+     // Step 2: Allocate & activate session, create omni_context
+     // ================================================================
+     std::string session_id = session_mgr.allocate();
++    // A just-closed peer can still be draining the last non-spoken unit.
++    // Wait briefly for release, without taking ownership of a live session.
++    if (session_id.empty() && parsed_init.fc_duplex && std::getenv("DIVE_RECONNECT") &&
++        std::strcmp(std::getenv("DIVE_RECONNECT"), "1") == 0) {
++        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4500);
++        while (session_id.empty() && send_state->is_open() &&
++               std::chrono::steady_clock::now() < deadline) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(40));
++            session_id = session_mgr.allocate();
++        }
++    }
+     if (session_id.empty()) {
+         // Already an active session
+         LOG_ERR("WS /backend: session.init rejected — active session exists\n");
+@@ -2172,18 +2228,22 @@
+             fc_translate_event("", ev, *fc_out);
+         };
+         octx->audio_output_cb = [fc_out, octx, sess_state](const float * samples, int n_samples,
+-                                                           int sample_rate, bool /*is_final*/) {
+-            if (samples == nullptr || n_samples <= 0) {
+-                return;
+-            }
++                                                           int sample_rate, bool is_final) {
+             if (sess_state) {
+                 sess_state->last_progress_ns.store(now_ns(), std::memory_order_relaxed);
+             }
+-            const std::string b64 = float32_pcm_to_b64(samples, n_samples);
+-            fc_enqueue(*fc_out, fc_make_audio_delta(octx->audio_output_unit_index.load(),
+-                                                    b64, sample_rate));
++            const int unit = octx->audio_output_unit_index.load();
++            if (samples && n_samples > 0) {
++                fc_enqueue(*fc_out, fc_make_audio_delta(unit, float32_pcm_to_b64(samples, n_samples), sample_rate));
++            }
++            if (is_final) {
++                std::lock_guard<std::mutex> lk(fc_out->mtx);
++                fc_out->last_final_audio = std::max(fc_out->last_final_audio, unit);
++                fc_out->cv.notify_all();
++            }
+         };
+         if (parsed_init.use_tts && parsed_init.generate_audio && octx->token2wav_initialized) {
++            fc_out->wait_for_audio = true;
+             fc_metrics = std::make_shared<FcMetricsState>(fc_out);
+             octx->unit_timing_cb = [fc_metrics](int unit_index, double tts_prep_ms,
+                                                 double tts_ms, double token2wav_ms) {
+@@ -2376,6 +2436,25 @@
+             const std::string input_id = parsed_input.input_id.empty()
+                 ? ("unit_" + std::to_string(response_seq)) : parsed_input.input_id;
+ 
++            // FC consumes the interrupt frame in-order. Cancel pending waveform
++            // work before admitting the next unit, keeping input indices intact.
++            if (parsed_input.force_listen && std::getenv("DIVE_FC_INTERRUPT") &&
++                std::strcmp(std::getenv("DIVE_FC_INTERRUPT"), "1") == 0) {
++                fc_out->cancel_audio(octx->fc_unit_index);
++                if (octx->t2w_thread_running.load() && octx->t2w_thread_info && parsed_init.generate_audio) {
++                    auto & wave = *octx->t2w_thread_info;
++                    std::unique_lock<std::mutex> lock(wave.mtx);
++                    omni_abort_audio(octx);
++                    if (!wave.cv.wait_for(lock, std::chrono::seconds(3), [&] {
++                            return !octx->break_event.load() || !octx->t2w_thread_running.load();
++                        }) || octx->break_event.load()) {
++                        lock.unlock();
++                        fail_fast(session_id, "audio_interrupt_timeout");
++                        return;
++                    }
++                }
++                octx->force_listen_next.store(true);
++            }
+             omni_fc_set_input_id(octx, input_id);
+ 
+             const auto t_prefill_start = std::chrono::steady_clock::now();
